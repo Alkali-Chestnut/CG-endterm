@@ -1,0 +1,7 @@
+# CMake / Visual Studio 构建产物
+build/
+.vs/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.vcxproj.user

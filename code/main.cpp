@@ -1,0 +1,985 @@
+// Fireworks - a compact CPU particle system with OpenGL 3.3.
+//
+// The show runs by itself: every few seconds it launches one to three random
+// shells, each bursting into a random style.  The only interaction is moving
+// the camera (left-drag to orbit, wheel to zoom).
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <mmsystem.h>
+
+#define GLFW_INCLUDE_NONE
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "shaders.h"
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Minimal OpenGL loader: only the entry points used by this file.
+// ---------------------------------------------------------------------------
+#define GL_FUNCTIONS(X)                                                              \
+    X(PFNGLVIEWPORTPROC, glViewport)                                                 \
+    X(PFNGLCLEARCOLORPROC, glClearColor)                                             \
+    X(PFNGLCLEARPROC, glClear)                                                       \
+    X(PFNGLENABLEPROC, glEnable)                                                     \
+    X(PFNGLDISABLEPROC, glDisable)                                                   \
+    X(PFNGLDEPTHFUNCPROC, glDepthFunc)                                               \
+    X(PFNGLDEPTHMASKPROC, glDepthMask)                                               \
+    X(PFNGLBLENDFUNCPROC, glBlendFunc)                                               \
+    X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays)                                   \
+    X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray)                                   \
+    X(PFNGLDELETEVERTEXARRAYSPROC, glDeleteVertexArrays)                             \
+    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray)                   \
+    X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)                           \
+    X(PFNGLVERTEXATTRIBDIVISORPROC, glVertexAttribDivisor)                           \
+    X(PFNGLGENBUFFERSPROC, glGenBuffers)                                             \
+    X(PFNGLBINDBUFFERPROC, glBindBuffer)                                             \
+    X(PFNGLBUFFERDATAPROC, glBufferData)                                             \
+    X(PFNGLDELETEBUFFERSPROC, glDeleteBuffers)                                       \
+    X(PFNGLDRAWARRAYSPROC, glDrawArrays)                                             \
+    X(PFNGLDRAWARRAYSINSTANCEDPROC, glDrawArraysInstanced)                           \
+    X(PFNGLCREATESHADERPROC, glCreateShader)                                         \
+    X(PFNGLSHADERSOURCEPROC, glShaderSource)                                         \
+    X(PFNGLCOMPILESHADERPROC, glCompileShader)                                       \
+    X(PFNGLGETSHADERIVPROC, glGetShaderiv)                                           \
+    X(PFNGLGETSHADERINFOLOGPROC, glGetShaderInfoLog)                                 \
+    X(PFNGLDELETESHADERPROC, glDeleteShader)                                         \
+    X(PFNGLCREATEPROGRAMPROC, glCreateProgram)                                       \
+    X(PFNGLATTACHSHADERPROC, glAttachShader)                                         \
+    X(PFNGLLINKPROGRAMPROC, glLinkProgram)                                           \
+    X(PFNGLGETPROGRAMIVPROC, glGetProgramiv)                                         \
+    X(PFNGLGETPROGRAMINFOLOGPROC, glGetProgramInfoLog)                               \
+    X(PFNGLUSEPROGRAMPROC, glUseProgram)                                             \
+    X(PFNGLDELETEPROGRAMPROC, glDeleteProgram)                                       \
+    X(PFNGLGETUNIFORMLOCATIONPROC, glGetUniformLocation)                             \
+    X(PFNGLUNIFORM1IPROC, glUniform1i)                                               \
+    X(PFNGLUNIFORM1FPROC, glUniform1f)                                               \
+    X(PFNGLUNIFORM2FPROC, glUniform2f)                                               \
+    X(PFNGLUNIFORM3FPROC, glUniform3f)                                               \
+    X(PFNGLUNIFORM3FVPROC, glUniform3fv)                                             \
+    X(PFNGLUNIFORMMATRIX4FVPROC, glUniformMatrix4fv)                                 \
+    X(PFNGLGENTEXTURESPROC, glGenTextures)                                           \
+    X(PFNGLBINDTEXTUREPROC, glBindTexture)                                           \
+    X(PFNGLACTIVETEXTUREPROC, glActiveTexture)                                       \
+    X(PFNGLTEXIMAGE2DPROC, glTexImage2D)                                             \
+    X(PFNGLTEXPARAMETERIPROC, glTexParameteri)                                       \
+    X(PFNGLDELETETEXTURESPROC, glDeleteTextures)                                     \
+    X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers)                                   \
+    X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer)                                   \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D)                         \
+    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, glCheckFramebufferStatus)                     \
+    X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers)                             \
+    X(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers)                                 \
+    X(PFNGLBINDRENDERBUFFERPROC, glBindRenderbuffer)                                 \
+    X(PFNGLRENDERBUFFERSTORAGEPROC, glRenderbufferStorage)                           \
+    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer)                   \
+    X(PFNGLDELETERENDERBUFFERSPROC, glDeleteRenderbuffers)
+
+#define GL_DEFINE(type, name) type name = nullptr;
+GL_FUNCTIONS(GL_DEFINE)
+#undef GL_DEFINE
+
+bool loadGL() {
+#define GL_LOAD(type, name)                                                          \
+    name = reinterpret_cast<type>(glfwGetProcAddress(#name));                        \
+    if (!name) {                                                                     \
+        std::fprintf(stderr, "missing OpenGL entry point: %s\n", #name);             \
+        return false;                                                                \
+    }
+    GL_FUNCTIONS(GL_LOAD)
+#undef GL_LOAD
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+constexpr float kPi = 3.14159265358979f;
+constexpr float kGroundRadius = 8000.0f;
+constexpr int kMaxParticles = 20000;
+constexpr int kMaxLights = 8;
+
+std::mt19937 gRng(20261212u);
+
+float randomFloat(float a, float b) {
+    return std::uniform_real_distribution<float>(a, b)(gRng);
+}
+
+int randomInt(int a, int b) {
+    return std::uniform_int_distribution<int>(a, b)(gRng);
+}
+
+glm::vec3 randomDirection() {
+    const float z = randomFloat(-1.0f, 1.0f);
+    const float angle = randomFloat(0.0f, 2.0f * kPi);
+    const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+    return glm::vec3(r * std::cos(angle), z, r * std::sin(angle));
+}
+
+// ---------------------------------------------------------------------------
+// Shader helpers
+// ---------------------------------------------------------------------------
+GLuint compileShader(GLenum type, const char* source) {
+    const GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "shader compile error:\n%s\n", log);
+    }
+    return shader;
+}
+
+GLuint createProgram(const char* vertexSource, const char* fragmentSource) {
+    const GLuint vs = compileShader(GL_VERTEX_SHADER, vertexSource);
+    const GLuint fs = compileShader(GL_FRAGMENT_SHADER, fragmentSource);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(program, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "program link error:\n%s\n", log);
+    }
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return program;
+}
+
+void setMat4(GLuint program, const char* name, const glm::mat4& value) {
+    glUniformMatrix4fv(glGetUniformLocation(program, name), 1, GL_FALSE, glm::value_ptr(value));
+}
+
+void setVec3(GLuint program, const char* name, const glm::vec3& value) {
+    glUniform3f(glGetUniformLocation(program, name), value.x, value.y, value.z);
+}
+
+void bindTexture(GLenum target, GLuint texture, int unit) {
+    glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+    glBindTexture(target, texture);
+}
+
+// ---------------------------------------------------------------------------
+// Camera (orbit with the left mouse button, zoom with the wheel)
+// ---------------------------------------------------------------------------
+glm::vec3 gTarget(0.0f, 33.0f, 0.0f);
+float gYaw = 18.0f;
+float gPitch = 2.0f;
+float gDistance = 74.0f;
+bool gDragging = false;
+double gLastMouseX = 0.0;
+double gLastMouseY = 0.0;
+
+float minPitchDegrees() {
+    const float ratio = glm::clamp((4.0f - gTarget.y) / gDistance, -1.0f, 1.0f);
+    return std::max(glm::degrees(std::asin(ratio)), -85.0f);
+}
+
+glm::vec3 cameraPosition() {
+    const float yawRad = glm::radians(gYaw);
+    const float pitchRad = glm::radians(gPitch);
+    const glm::vec3 offset(std::cos(pitchRad) * std::sin(yawRad), std::sin(pitchRad),
+                           std::cos(pitchRad) * std::cos(yawRad));
+    return gTarget + offset * gDistance;
+}
+
+void mouseButtonCallback(GLFWwindow* window, int button, int action, int /*mods*/) {
+    if (button != GLFW_MOUSE_BUTTON_LEFT) {
+        return;
+    }
+    gDragging = action == GLFW_PRESS;
+    if (gDragging) {
+        glfwGetCursorPos(window, &gLastMouseX, &gLastMouseY);
+    }
+}
+
+void cursorCallback(GLFWwindow* /*window*/, double x, double y) {
+    if (!gDragging) {
+        return;
+    }
+    gYaw += static_cast<float>(x - gLastMouseX) * 0.25f;
+    gPitch += static_cast<float>(y - gLastMouseY) * 0.20f;
+    gPitch = glm::clamp(gPitch, minPitchDegrees(), 78.0f);
+    gLastMouseX = x;
+    gLastMouseY = y;
+}
+
+void scrollCallback(GLFWwindow* /*window*/, double /*xoffset*/, double yoffset) {
+    gDistance = glm::clamp(gDistance * std::pow(0.9f, static_cast<float>(yoffset)), 20.0f, 160.0f);
+    gPitch = glm::clamp(gPitch, minPitchDegrees(), 78.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Render targets (HDR scene + one half-resolution bloom buffer pair)
+// ---------------------------------------------------------------------------
+struct Targets {
+    int width = 0;
+    int height = 0;
+    int bloomWidth = 1;
+    int bloomHeight = 1;
+    GLuint fbo = 0;
+    GLuint color = 0;
+    GLuint depth = 0;
+    GLuint bloomFbo = 0;
+    GLuint bloom[2] = {0, 0};
+};
+
+Targets gTargets;
+
+void destroyTargets() {
+    if (gTargets.fbo) glDeleteFramebuffers(1, &gTargets.fbo);
+    if (gTargets.bloomFbo) glDeleteFramebuffers(1, &gTargets.bloomFbo);
+    if (gTargets.color) glDeleteTextures(1, &gTargets.color);
+    if (gTargets.bloom[0]) glDeleteTextures(2, gTargets.bloom);
+    if (gTargets.depth) glDeleteRenderbuffers(1, &gTargets.depth);
+    gTargets = Targets();
+}
+
+void createTargets(int width, int height) {
+    if (width == gTargets.width && height == gTargets.height && gTargets.fbo) {
+        return;
+    }
+    destroyTargets();
+    gTargets.width = width;
+    gTargets.height = height;
+    gTargets.bloomWidth = std::max(1, width / 2);
+    gTargets.bloomHeight = std::max(1, height / 2);
+
+    glGenFramebuffers(1, &gTargets.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, gTargets.fbo);
+    glGenTextures(1, &gTargets.color);
+    glBindTexture(GL_TEXTURE_2D, gTargets.color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gTargets.color, 0);
+
+    glGenRenderbuffers(1, &gTargets.depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, gTargets.depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gTargets.depth);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        std::fprintf(stderr, "scene framebuffer is incomplete\n");
+    }
+
+    glGenFramebuffers(1, &gTargets.bloomFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, gTargets.bloomFbo);
+    glGenTextures(2, gTargets.bloom);
+    for (GLuint texture : gTargets.bloom) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, gTargets.bloomWidth, gTargets.bloomHeight, 0,
+                     GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Night-sky cubemap, generated procedurally
+// ---------------------------------------------------------------------------
+uint32_t hashU32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float hash01(int x, int y, int z) {
+    const uint32_t h = hashU32(static_cast<uint32_t>(x) * 73856093u ^
+                               static_cast<uint32_t>(y) * 19349663u ^
+                               static_cast<uint32_t>(z) * 83492791u);
+    return static_cast<float>(h & 0xFFFFFFu) / 16777215.0f;
+}
+
+glm::vec3 cubeDirection(int face, float u, float v) {
+    switch (face) {
+    case 0: return glm::vec3(1.0f, -v, -u);
+    case 1: return glm::vec3(-1.0f, -v, u);
+    case 2: return glm::vec3(u, 1.0f, v);
+    case 3: return glm::vec3(u, -1.0f, -v);
+    case 4: return glm::vec3(u, -v, 1.0f);
+    default: return glm::vec3(-u, -v, -1.0f);
+    }
+}
+
+GLuint createSkyTexture() {
+    const int size = 512;
+    std::vector<unsigned char> pixels(static_cast<size_t>(size) * size * 3 * 6);
+    for (int face = 0; face < 6; ++face) {
+        for (int y = 0; y < size; ++y) {
+            const float v = 2.0f * (static_cast<float>(y) + 0.5f) / size - 1.0f;
+            for (int x = 0; x < size; ++x) {
+                const float u = 2.0f * (static_cast<float>(x) + 0.5f) / size - 1.0f;
+                const glm::vec3 dir = glm::normalize(cubeDirection(face, u, v));
+
+                glm::vec3 color(0.0f);
+                const float star = hash01(static_cast<int>(std::floor(dir.x * 900.0f)),
+                                          static_cast<int>(std::floor(dir.y * 900.0f)),
+                                          static_cast<int>(std::floor(dir.z * 900.0f)));
+                if (star > 0.998f) {
+                    const float b = (star - 0.998f) / 0.002f;
+                    color = glm::vec3(0.8f, 0.85f, 1.0f) * (b * b * 1.6f);
+                }
+
+                color = glm::clamp(color, glm::vec3(0.0f), glm::vec3(1.0f));
+                const size_t index =
+                    ((static_cast<size_t>(face) * size + y) * size + x) * 3;
+                pixels[index + 0] = static_cast<unsigned char>(color.r * 255.0f);
+                pixels[index + 1] = static_cast<unsigned char>(color.g * 255.0f);
+                pixels[index + 2] = static_cast<unsigned char>(color.b * 255.0f);
+            }
+        }
+    }
+
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, texture);
+    for (int face = 0; face < 6; ++face) {
+        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(face), 0, GL_RGB8, size,
+                     size, 0, GL_RGB, GL_UNSIGNED_BYTE,
+                     pixels.data() + static_cast<size_t>(face) * size * size * 3);
+    }
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    return texture;
+}
+
+// ---------------------------------------------------------------------------
+// Ground: the outer surface of a huge sphere
+// ---------------------------------------------------------------------------
+glm::vec3 groundPoint(float phi, float theta) {
+    const float sinPhi = std::sin(phi);
+    return glm::vec3(kGroundRadius * sinPhi * std::cos(theta),
+                     kGroundRadius * (std::cos(phi) - 1.0f),
+                     kGroundRadius * sinPhi * std::sin(theta));
+}
+
+GLuint createGroundMesh(GLsizei& vertexCount) {
+    constexpr int kStacks = 96;
+    constexpr int kSlices = 128;
+    std::vector<float> vertices;
+    vertices.reserve(static_cast<size_t>(kStacks) * kSlices * 18);
+    for (int stack = 0; stack < kStacks; ++stack) {
+        const float phi0 = kPi * static_cast<float>(stack) / kStacks;
+        const float phi1 = kPi * static_cast<float>(stack + 1) / kStacks;
+        for (int slice = 0; slice < kSlices; ++slice) {
+            const float theta0 = 2.0f * kPi * static_cast<float>(slice) / kSlices;
+            const float theta1 = 2.0f * kPi * static_cast<float>(slice + 1) / kSlices;
+            const glm::vec3 p00 = groundPoint(phi0, theta0);
+            const glm::vec3 p01 = groundPoint(phi0, theta1);
+            const glm::vec3 p10 = groundPoint(phi1, theta0);
+            const glm::vec3 p11 = groundPoint(phi1, theta1);
+            const glm::vec3 corners[6] = {p00, p10, p11, p00, p11, p01};
+            for (int i = 0; i < 6; ++i) {
+                vertices.push_back(corners[i].x);
+                vertices.push_back(corners[i].y);
+                vertices.push_back(corners[i].z);
+            }
+        }
+    }
+    vertexCount = static_cast<GLsizei>(vertices.size() / 3);
+
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(float)),
+                 vertices.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 3, nullptr);
+    return vao;
+}
+
+// ---------------------------------------------------------------------------
+// Particles, shells and lights
+// ---------------------------------------------------------------------------
+struct Particle {
+    glm::vec3 position{0.0f};
+    glm::vec3 velocity{0.0f};
+    glm::vec3 color{1.0f};
+    float size = 0.2f;
+    float life = 1.0f;
+    float maxLife = 1.0f;
+    float drag = 0.5f;
+    float gravity = 3.0f;
+    float phase = 0.0f;
+};
+
+struct Instance {
+    glm::vec3 position;
+    glm::vec3 velocity;
+    glm::vec3 color;
+    float size;
+    float life;
+    float phase;
+};
+
+enum class ShellType { Peony, Willow, Ring, Chrysanthemum, Count };
+
+struct Rocket {
+    glm::vec3 position{0.0f};
+    glm::vec3 velocity{0.0f};
+    glm::vec3 color{1.0f};
+    ShellType type = ShellType::Peony;
+    float trailTimer = 0.0f;
+};
+
+struct PointLight {
+    glm::vec3 position{0.0f};
+    glm::vec3 color{1.0f};
+    float intensity = 0.0f;
+    float baseIntensity = 1.0f;
+    float life = 0.0f;
+    float maxLife = 1.0f;
+};
+
+const glm::vec3 kPalette[] = {
+    glm::vec3(1.00f, 0.25f, 0.15f), glm::vec3(1.00f, 0.35f, 0.75f),
+    glm::vec3(0.20f, 0.75f, 1.00f), glm::vec3(0.30f, 1.00f, 0.45f),
+    glm::vec3(0.70f, 0.35f, 1.00f), glm::vec3(1.00f, 0.60f, 0.15f),
+    glm::vec3(0.90f, 0.95f, 1.00f),
+};
+constexpr int kPaletteSize = static_cast<int>(sizeof(kPalette) / sizeof(kPalette[0]));
+
+std::vector<Particle> gParticles;
+std::vector<Rocket> gRockets;
+std::vector<PointLight> gLights;
+std::vector<Instance> gInstances;
+float gTime = 0.0f;
+float gLaunchTimer = 1.2f;
+
+void addSpark(const glm::vec3& position, const glm::vec3& velocity, const glm::vec3& color,
+              float size, float life, float drag, float gravity) {
+    if (static_cast<int>(gParticles.size()) >= kMaxParticles) {
+        return;
+    }
+    Particle p;
+    p.position = position;
+    p.velocity = velocity;
+    p.color = color;
+    p.size = size;
+    p.life = p.maxLife = life;
+    p.drag = drag;
+    p.gravity = gravity;
+    p.phase = randomFloat(0.0f, 2.0f * kPi);
+    gParticles.push_back(p);
+}
+
+void addLight(const glm::vec3& position, const glm::vec3& color, float intensity, float life) {
+    if (static_cast<int>(gLights.size()) >= kMaxLights) {
+        gLights.erase(gLights.begin());
+    }
+    PointLight light;
+    light.position = position;
+    light.color = color;
+    light.intensity = intensity;
+    light.baseIntensity = intensity;
+    light.life = light.maxLife = life;
+    gLights.push_back(light);
+}
+
+// ---------------------------------------------------------------------------
+// Procedural "boom" WAV, played through the Windows sound API
+// ---------------------------------------------------------------------------
+std::vector<char> gBoomWav;
+
+void writeU16(std::vector<char>& bytes, size_t offset, uint16_t value) {
+    bytes[offset + 0] = static_cast<char>(value & 0xFF);
+    bytes[offset + 1] = static_cast<char>((value >> 8) & 0xFF);
+}
+
+void writeU32(std::vector<char>& bytes, size_t offset, uint32_t value) {
+    bytes[offset + 0] = static_cast<char>(value & 0xFF);
+    bytes[offset + 1] = static_cast<char>((value >> 8) & 0xFF);
+    bytes[offset + 2] = static_cast<char>((value >> 16) & 0xFF);
+    bytes[offset + 3] = static_cast<char>((value >> 24) & 0xFF);
+}
+
+void buildBoom() {
+    const uint32_t sampleRate = 44100;
+    const uint32_t samples = sampleRate; // one second
+    const uint32_t dataBytes = samples * 2;
+    gBoomWav.assign(44 + dataBytes, 0);
+    std::memcpy(gBoomWav.data(), "RIFF", 4);
+    writeU32(gBoomWav, 4, 36 + dataBytes);
+    std::memcpy(gBoomWav.data() + 8, "WAVEfmt ", 8);
+    writeU32(gBoomWav, 16, 16);
+    writeU16(gBoomWav, 20, 1); // PCM
+    writeU16(gBoomWav, 22, 1); // mono
+    writeU32(gBoomWav, 24, sampleRate);
+    writeU32(gBoomWav, 28, sampleRate * 2);
+    writeU16(gBoomWav, 32, 2);
+    writeU16(gBoomWav, 34, 16);
+    std::memcpy(gBoomWav.data() + 36, "data", 4);
+    writeU32(gBoomWav, 40, dataBytes);
+
+    uint32_t noiseState = 0x12345678u;
+    float phase = 0.0f;
+    for (uint32_t i = 0; i < samples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(sampleRate);
+        phase += 2.0f * kPi * (110.0f - 70.0f * t) / static_cast<float>(sampleRate);
+        noiseState ^= noiseState << 13;
+        noiseState ^= noiseState >> 17;
+        noiseState ^= noiseState << 5;
+        const float noise = static_cast<float>(noiseState & 0xFFFF) / 32767.5f - 1.0f;
+        const float value = (0.65f * std::sin(phase) +
+                             0.45f * noise * std::exp(-10.0f * t)) *
+                            std::exp(-4.0f * t);
+        const int16_t pcm = static_cast<int16_t>(glm::clamp(value, -1.0f, 1.0f) * 32000.0f);
+        writeU16(gBoomWav, 44 + static_cast<size_t>(i) * 2, static_cast<uint16_t>(pcm));
+    }
+}
+
+void playBoom() {
+    PlaySoundA(reinterpret_cast<LPCSTR>(gBoomWav.data()), nullptr,
+               SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+// ---------------------------------------------------------------------------
+// Shells
+// ---------------------------------------------------------------------------
+void burst(const glm::vec3& position, ShellType type, const glm::vec3& color) {
+    if (type == ShellType::Peony) {
+        const int count = randomInt(380, 520);
+        for (int i = 0; i < count; ++i) {
+            const glm::vec3 dir = randomDirection();
+            const glm::vec3 sparkColor =
+                color * randomFloat(1.2f, 2.1f) + glm::vec3(randomFloat(0.0f, 0.35f));
+            addSpark(position, dir * randomFloat(9.0f, 17.0f), sparkColor,
+                     randomFloat(0.35f, 0.55f), randomFloat(1.6f, 2.5f), 0.5f, 3.0f);
+        }
+    } else if (type == ShellType::Willow) {
+        const int count = randomInt(280, 380);
+        for (int i = 0; i < count; ++i) {
+            const glm::vec3 dir = randomDirection();
+            const glm::vec3 sparkColor =
+                glm::vec3(1.0f, 0.62f, 0.20f) * randomFloat(1.0f, 1.8f);
+            addSpark(position, dir * randomFloat(5.0f, 12.0f), sparkColor,
+                     randomFloat(0.28f, 0.42f), randomFloat(2.8f, 4.0f), 0.08f, 7.0f);
+        }
+    } else if (type == ShellType::Ring) {
+        const glm::vec3 normal = randomDirection();
+        const glm::vec3 helper =
+            std::abs(normal.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+        const glm::vec3 axisU = glm::normalize(glm::cross(normal, helper));
+        const glm::vec3 axisV = glm::cross(normal, axisU);
+        const int count = 240;
+        for (int i = 0; i < count; ++i) {
+            const float angle = 2.0f * kPi * static_cast<float>(i) / count +
+                                randomFloat(-0.03f, 0.03f);
+            const glm::vec3 dir = axisU * std::cos(angle) + axisV * std::sin(angle);
+            addSpark(position, dir * randomFloat(13.0f, 17.0f), color * randomFloat(1.3f, 2.0f),
+                     randomFloat(0.35f, 0.50f), randomFloat(1.8f, 2.5f), 0.4f, 3.0f);
+        }
+    } else {
+        const glm::vec3 second = glm::mix(color, glm::vec3(1.0f) - color, 0.6f);
+        const int count = randomInt(450, 620);
+        for (int i = 0; i < count; ++i) {
+            const glm::vec3 dir = randomDirection();
+            const glm::vec3 sparkColor =
+                (i % 3 == 0 ? second : color) * randomFloat(1.2f, 2.1f);
+            addSpark(position, dir * randomFloat(8.0f, 15.0f), sparkColor,
+                     randomFloat(0.35f, 0.50f), randomFloat(2.2f, 3.4f), 0.45f, 3.5f);
+        }
+    }
+    addLight(position, color, 100.0f, 0.9f);
+    playBoom();
+}
+
+void launchRocket() {
+    Rocket rocket;
+    rocket.position = glm::vec3(randomFloat(-38.0f, 38.0f), 0.0f, randomFloat(-38.0f, 38.0f));
+    rocket.velocity = glm::vec3(randomFloat(-2.0f, 2.0f), randomFloat(31.0f, 37.0f),
+                                randomFloat(-2.0f, 2.0f));
+    rocket.type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Count) - 1));
+    rocket.color = kPalette[randomInt(0, kPaletteSize - 1)];
+    gRockets.push_back(rocket);
+}
+
+void updateRockets(float dt) {
+    for (size_t i = gRockets.size(); i-- > 0;) {
+        Rocket& rocket = gRockets[i];
+        rocket.velocity.y -= 14.0f * dt;
+        rocket.position += rocket.velocity * dt;
+
+        rocket.trailTimer -= dt;
+        if (rocket.trailTimer <= 0.0f) {
+            rocket.trailTimer = 0.025f;
+            addSpark(rocket.position, glm::vec3(0.0f, -2.0f, 0.0f),
+                     glm::vec3(1.0f, 0.75f, 0.35f) * randomFloat(1.2f, 2.0f),
+                     randomFloat(0.10f, 0.18f), randomFloat(0.25f, 0.5f), 1.0f, 2.0f);
+        }
+
+        if (rocket.velocity.y <= 0.0f) {
+            burst(rocket.position, rocket.type, rocket.color);
+            gRockets[i] = gRockets.back();
+            gRockets.pop_back();
+        }
+    }
+}
+
+void updateParticles(float dt) {
+    for (size_t i = 0; i < gParticles.size();) {
+        Particle& p = gParticles[i];
+        p.velocity *= std::exp(-p.drag * dt);
+        p.velocity.y -= p.gravity * dt;
+        p.position += p.velocity * dt;
+        p.life -= dt;
+        if (p.life <= 0.0f) {
+            gParticles[i] = gParticles.back();
+            gParticles.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
+
+void updateLights(float dt) {
+    for (size_t i = 0; i < gLights.size();) {
+        PointLight& light = gLights[i];
+        light.life -= dt;
+        if (light.life <= 0.0f) {
+            gLights[i] = gLights.back();
+            gLights.pop_back();
+        } else {
+            const float ratio = light.life / light.maxLife;
+            light.intensity = light.baseIntensity * ratio * ratio;
+            ++i;
+        }
+    }
+}
+
+void updateAutoLaunch(float dt) {
+    gLaunchTimer -= dt;
+    if (gLaunchTimer > 0.0f) {
+        return;
+    }
+    int count = randomInt(1, 3);
+    count = std::min(count, 5 - static_cast<int>(gRockets.size()));
+    for (int i = 0; i < count; ++i) {
+        launchRocket();
+    }
+    gLaunchTimer = randomFloat(1.4f, 2.6f);
+}
+
+// ---------------------------------------------------------------------------
+// OpenGL objects
+// ---------------------------------------------------------------------------
+GLuint gSkyProgram = 0;
+GLuint gGroundProgram = 0;
+GLuint gParticleProgram = 0;
+GLuint gBrightProgram = 0;
+GLuint gBlurProgram = 0;
+GLuint gCompositeProgram = 0;
+
+GLuint gSkyTexture = 0;
+GLuint gGroundVao = 0;
+GLsizei gGroundVertexCount = 0;
+GLuint gFullscreenVao = 0;
+GLuint gParticleVao = 0;
+GLuint gParticleQuadVbo = 0;
+GLuint gParticleInstanceVbo = 0;
+
+void createParticleGeometry() {
+    const float quad[] = {-1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
+                          -1.0f, -1.0f, 1.0f, 1.0f,  -1.0f, 1.0f};
+    glGenVertexArrays(1, &gParticleVao);
+    glGenBuffers(1, &gParticleQuadVbo);
+    glGenBuffers(1, &gParticleInstanceVbo);
+
+    glBindVertexArray(gParticleVao);
+    glBindBuffer(GL_ARRAY_BUFFER, gParticleQuadVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 2, nullptr);
+
+    glBindBuffer(GL_ARRAY_BUFFER, gParticleInstanceVbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(Instance) * kMaxParticles),
+                 nullptr, GL_STREAM_DRAW);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Instance),
+                          reinterpret_cast<const void*>(offsetof(Instance, position)));
+    glVertexAttribDivisor(1, 1);
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(Instance),
+                          reinterpret_cast<const void*>(offsetof(Instance, velocity)));
+    glVertexAttribDivisor(2, 1);
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(Instance),
+                          reinterpret_cast<const void*>(offsetof(Instance, color)));
+    glVertexAttribDivisor(3, 1);
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, sizeof(Instance),
+                          reinterpret_cast<const void*>(offsetof(Instance, size)));
+    glVertexAttribDivisor(4, 1);
+    glEnableVertexAttribArray(5);
+    glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, sizeof(Instance),
+                          reinterpret_cast<const void*>(offsetof(Instance, life)));
+    glVertexAttribDivisor(5, 1);
+    glEnableVertexAttribArray(6);
+    glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, sizeof(Instance),
+                          reinterpret_cast<const void*>(offsetof(Instance, phase)));
+    glVertexAttribDivisor(6, 1);
+    glBindVertexArray(0);
+}
+
+void setupGL() {
+    gSkyProgram = createProgram(kFullscreenVert, kSkyFrag);
+    gGroundProgram = createProgram(kGroundVert, kGroundFrag);
+    gParticleProgram = createProgram(kParticleVert, kParticleFrag);
+    gBrightProgram = createProgram(kFullscreenVert, kBrightFrag);
+    gBlurProgram = createProgram(kFullscreenVert, kBlurFrag);
+    gCompositeProgram = createProgram(kFullscreenVert, kCompositeFrag);
+
+    gSkyTexture = createSkyTexture();
+    gGroundVao = createGroundMesh(gGroundVertexCount);
+    glGenVertexArrays(1, &gFullscreenVao);
+    createParticleGeometry();
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+void drawFullscreen() {
+    glBindVertexArray(gFullscreenVao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void render(GLFWwindow* window) {
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(window, &width, &height);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    createTargets(width, height);
+
+    const glm::mat4 view =
+        glm::lookAt(cameraPosition(), gTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 projection =
+        glm::perspective(glm::radians(50.0f), static_cast<float>(width) / height, 0.5f, 3000.0f);
+    const glm::mat4 viewProjection = projection * view;
+    const glm::vec3 camera = cameraPosition();
+
+    glBindFramebuffer(GL_FRAMEBUFFER, gTargets.fbo);
+    glViewport(0, 0, width, height);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    // Sky box.
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_BLEND);
+    glUseProgram(gSkyProgram);
+    setMat4(gSkyProgram, "uInvViewProj", glm::inverse(viewProjection));
+    setVec3(gSkyProgram, "uCam", camera);
+    bindTexture(GL_TEXTURE_CUBE_MAP, gSkyTexture, 0);
+    glUniform1i(glGetUniformLocation(gSkyProgram, "uSky"), 0);
+    drawFullscreen();
+
+    // Ground sphere, lit by the active firework flashes.
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    glUseProgram(gGroundProgram);
+    setMat4(gGroundProgram, "uViewProj", viewProjection);
+    setVec3(gGroundProgram, "uCam", camera);
+    glUniform1f(glGetUniformLocation(gGroundProgram, "uRadius"), kGroundRadius);
+    const int lightCount = static_cast<int>(gLights.size());
+    glUniform1i(glGetUniformLocation(gGroundProgram, "uLightCount"), lightCount);
+    if (lightCount > 0) {
+        glm::vec3 positions[kMaxLights];
+        glm::vec3 colors[kMaxLights];
+        for (int i = 0; i < lightCount; ++i) {
+            positions[i] = gLights[static_cast<size_t>(i)].position;
+            colors[i] = gLights[static_cast<size_t>(i)].color *
+                        gLights[static_cast<size_t>(i)].intensity;
+        }
+        glUniform3fv(glGetUniformLocation(gGroundProgram, "uLightPos"), lightCount,
+                     &positions[0].x);
+        glUniform3fv(glGetUniformLocation(gGroundProgram, "uLightColor"), lightCount,
+                     &colors[0].x);
+    }
+    glBindVertexArray(gGroundVao);
+    glDrawArrays(GL_TRIANGLES, 0, gGroundVertexCount);
+
+    // Particles.
+    gInstances.clear();
+    for (const Particle& p : gParticles) {
+        Instance instance;
+        instance.position = p.position;
+        instance.velocity = p.velocity;
+        instance.color = p.color;
+        instance.size = p.size;
+        instance.life = p.maxLife > 0.0f ? glm::clamp(p.life / p.maxLife, 0.0f, 1.0f) : 0.0f;
+        instance.phase = p.phase;
+        gInstances.push_back(instance);
+    }
+    if (!gInstances.empty()) {
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        glUseProgram(gParticleProgram);
+        setMat4(gParticleProgram, "uView", view);
+        setMat4(gParticleProgram, "uProj", projection);
+        glUniform1f(glGetUniformLocation(gParticleProgram, "uTime"), gTime);
+        glBindBuffer(GL_ARRAY_BUFFER, gParticleInstanceVbo);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(gInstances.size() * sizeof(Instance)),
+                     gInstances.data(), GL_STREAM_DRAW);
+        glBindVertexArray(gParticleVao);
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<GLsizei>(gInstances.size()));
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    }
+
+    // Bright pass into the half-resolution bloom buffer.
+    glDisable(GL_DEPTH_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, gTargets.bloomFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gTargets.bloom[0],
+                           0);
+    glViewport(0, 0, gTargets.bloomWidth, gTargets.bloomHeight);
+    glUseProgram(gBrightProgram);
+    bindTexture(GL_TEXTURE_2D, gTargets.color, 0);
+    glUniform1i(glGetUniformLocation(gBrightProgram, "uScene"), 0);
+    drawFullscreen();
+
+    // Separable Gaussian blur.
+    glUseProgram(gBlurProgram);
+    glUniform1i(glGetUniformLocation(gBlurProgram, "uTex"), 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gTargets.bloom[1],
+                           0);
+    bindTexture(GL_TEXTURE_2D, gTargets.bloom[0], 0);
+    glUniform2f(glGetUniformLocation(gBlurProgram, "uDir"),
+                1.0f / static_cast<float>(gTargets.bloomWidth), 0.0f);
+    drawFullscreen();
+
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gTargets.bloom[0],
+                           0);
+    bindTexture(GL_TEXTURE_2D, gTargets.bloom[1], 0);
+    glUniform2f(glGetUniformLocation(gBlurProgram, "uDir"), 0.0f,
+                1.0f / static_cast<float>(gTargets.bloomHeight));
+    drawFullscreen();
+
+    // Composite to the window.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width, height);
+    glUseProgram(gCompositeProgram);
+    bindTexture(GL_TEXTURE_2D, gTargets.color, 0);
+    bindTexture(GL_TEXTURE_2D, gTargets.bloom[0], 1);
+    glUniform1i(glGetUniformLocation(gCompositeProgram, "uScene"), 0);
+    glUniform1i(glGetUniformLocation(gCompositeProgram, "uBloom"), 1);
+    drawFullscreen();
+
+    glBindVertexArray(0);
+    glUseProgram(0);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+int main() {
+    if (!glfwInit()) {
+        std::fprintf(stderr, "failed to initialize GLFW\n");
+        return 1;
+    }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+
+    int windowWidth = 1280;
+    int windowHeight = 720;
+    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+    if (monitor) {
+        float scaleX = 1.0f;
+        float scaleY = 1.0f;
+        glfwGetMonitorContentScale(monitor, &scaleX, &scaleY);
+        windowWidth = static_cast<int>(std::lround(1280.0f * scaleX));
+        windowHeight = static_cast<int>(std::lround(720.0f * scaleY));
+    }
+
+    GLFWwindow* window =
+        glfwCreateWindow(windowWidth, windowHeight, "Fireworks", nullptr, nullptr);
+    if (!window) {
+        std::fprintf(stderr, "failed to create the OpenGL window\n");
+        glfwTerminate();
+        return 1;
+    }
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+    glfwSetMouseButtonCallback(window, mouseButtonCallback);
+    glfwSetCursorPosCallback(window, cursorCallback);
+    glfwSetScrollCallback(window, scrollCallback);
+
+    if (!loadGL()) {
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    setupGL();
+    buildBoom();
+
+    // A small opening salvo so the first seconds are not empty.
+    launchRocket();
+    launchRocket();
+    launchRocket();
+
+    double previous = glfwGetTime();
+    while (!glfwWindowShouldClose(window)) {
+        const double now = glfwGetTime();
+        const float dt = static_cast<float>(std::min(now - previous, 0.05));
+        previous = now;
+        gTime += dt;
+
+        updateParticles(dt);
+        updateRockets(dt);
+        updateLights(dt);
+        updateAutoLaunch(dt);
+        render(window);
+
+        glfwSwapBuffers(window);
+        glfwPollEvents();
+    }
+
+    destroyTargets();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}
