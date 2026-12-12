@@ -15,7 +15,7 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-add_executable(fireworks WIN32 code/main.cpp)
+add_executable(fireworks WIN32 code/main.cpp code/audio.cpp)
 
 target_include_directories(fireworks PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/glad/include"

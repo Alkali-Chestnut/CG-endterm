@@ -7,7 +7,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <mmsystem.h>
 
 #define GLFW_INCLUDE_NONE
 #include <glad/glad.h>
@@ -26,6 +25,7 @@
 #include <vector>
 
 #include "shaders.h"
+#include "audio.h"
 
 namespace {
 
@@ -202,6 +202,11 @@ glm::vec3 cameraPosition() {
     const glm::vec3 offset(std::cos(pitchRad) * std::sin(yawRad), std::sin(pitchRad),
                            std::cos(pitchRad) * std::cos(yawRad));
     return gTarget + offset * gDistance;
+}
+
+glm::vec3 cameraRight() {
+    const glm::vec3 forward = glm::normalize(gTarget - cameraPosition());
+    return glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
 }
 
 void mouseButtonCallback(GLFWwindow* window, int button, int action, int /*mods*/) {
@@ -436,6 +441,9 @@ struct Particle {
     float drag = 0.5f;
     float gravity = 3.0f;
     float phase = 0.0f;
+    uint8_t splitGen = 0; // recursive splits left; 0 = stays a normal spark
+    float fuse = 0.0f;    // seconds until this spark splits in place
+    uint32_t shellId = 0; // identifies which recursive shell this star belongs to
 };
 
 struct Instance {
@@ -447,7 +455,7 @@ struct Instance {
     float phase;
 };
 
-enum class ShellType { Peony, Willow, Ring, Chrysanthemum, Count };
+enum class ShellType { Peony, Willow, Ring, Chrysanthemum, Recursive, Count };
 
 struct Rocket {
     glm::vec3 position{0.0f};
@@ -474,17 +482,39 @@ const glm::vec3 kPalette[] = {
 };
 constexpr int kPaletteSize = static_cast<int>(sizeof(kPalette) / sizeof(kPalette[0]));
 
+struct PendingSplit {
+    glm::vec3 position;
+    glm::vec3 velocity;
+    glm::vec3 color;
+    uint8_t splitGen = 0;
+    uint32_t shellId = 0;
+};
+
 std::vector<Particle> gParticles;
 std::vector<Rocket> gRockets;
 std::vector<PointLight> gLights;
 std::vector<Instance> gInstances;
+std::vector<PendingSplit> gPendingSplits;
+
+struct RecursiveShellState {
+    uint32_t id = 0;
+    glm::vec3 center{0.0f};
+    float life = 0.0f;
+    bool playedFirstSplit = false;
+    bool playedSecondSplit = false;
+};
+
+// Recursive shells keep their slot for a while after bursting, because their
+// particles are still on screen and each recursion layer should sound once.
+std::vector<RecursiveShellState> gRecursiveShells;
+uint32_t gNextShellId = 1;
 float gTime = 0.0f;
 float gLaunchTimer = 1.2f;
 
-void addSpark(const glm::vec3& position, const glm::vec3& velocity, const glm::vec3& color,
-              float size, float life, float drag, float gravity) {
+Particle* addSpark(const glm::vec3& position, const glm::vec3& velocity,
+                   const glm::vec3& color, float size, float life, float drag, float gravity) {
     if (static_cast<int>(gParticles.size()) >= kMaxParticles) {
-        return;
+        return nullptr;
     }
     Particle p;
     p.position = position;
@@ -496,6 +526,7 @@ void addSpark(const glm::vec3& position, const glm::vec3& velocity, const glm::v
     p.gravity = gravity;
     p.phase = randomFloat(0.0f, 2.0f * kPi);
     gParticles.push_back(p);
+    return &gParticles.back();
 }
 
 void addLight(const glm::vec3& position, const glm::vec3& color, float intensity, float life) {
@@ -509,63 +540,6 @@ void addLight(const glm::vec3& position, const glm::vec3& color, float intensity
     light.baseIntensity = intensity;
     light.life = light.maxLife = life;
     gLights.push_back(light);
-}
-
-// ---------------------------------------------------------------------------
-// Procedural "boom" WAV, played through the Windows sound API
-// ---------------------------------------------------------------------------
-std::vector<char> gBoomWav;
-
-void writeU16(std::vector<char>& bytes, size_t offset, uint16_t value) {
-    bytes[offset + 0] = static_cast<char>(value & 0xFF);
-    bytes[offset + 1] = static_cast<char>((value >> 8) & 0xFF);
-}
-
-void writeU32(std::vector<char>& bytes, size_t offset, uint32_t value) {
-    bytes[offset + 0] = static_cast<char>(value & 0xFF);
-    bytes[offset + 1] = static_cast<char>((value >> 8) & 0xFF);
-    bytes[offset + 2] = static_cast<char>((value >> 16) & 0xFF);
-    bytes[offset + 3] = static_cast<char>((value >> 24) & 0xFF);
-}
-
-void buildBoom() {
-    const uint32_t sampleRate = 44100;
-    const uint32_t samples = sampleRate; // one second
-    const uint32_t dataBytes = samples * 2;
-    gBoomWav.assign(44 + dataBytes, 0);
-    std::memcpy(gBoomWav.data(), "RIFF", 4);
-    writeU32(gBoomWav, 4, 36 + dataBytes);
-    std::memcpy(gBoomWav.data() + 8, "WAVEfmt ", 8);
-    writeU32(gBoomWav, 16, 16);
-    writeU16(gBoomWav, 20, 1); // PCM
-    writeU16(gBoomWav, 22, 1); // mono
-    writeU32(gBoomWav, 24, sampleRate);
-    writeU32(gBoomWav, 28, sampleRate * 2);
-    writeU16(gBoomWav, 32, 2);
-    writeU16(gBoomWav, 34, 16);
-    std::memcpy(gBoomWav.data() + 36, "data", 4);
-    writeU32(gBoomWav, 40, dataBytes);
-
-    uint32_t noiseState = 0x12345678u;
-    float phase = 0.0f;
-    for (uint32_t i = 0; i < samples; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(sampleRate);
-        phase += 2.0f * kPi * (110.0f - 70.0f * t) / static_cast<float>(sampleRate);
-        noiseState ^= noiseState << 13;
-        noiseState ^= noiseState >> 17;
-        noiseState ^= noiseState << 5;
-        const float noise = static_cast<float>(noiseState & 0xFFFF) / 32767.5f - 1.0f;
-        const float value = (0.65f * std::sin(phase) +
-                             0.45f * noise * std::exp(-10.0f * t)) *
-                            std::exp(-4.0f * t);
-        const int16_t pcm = static_cast<int16_t>(glm::clamp(value, -1.0f, 1.0f) * 32000.0f);
-        writeU16(gBoomWav, 44 + static_cast<size_t>(i) * 2, static_cast<uint16_t>(pcm));
-    }
-}
-
-void playBoom() {
-    PlaySoundA(reinterpret_cast<LPCSTR>(gBoomWav.data()), nullptr,
-               SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +578,28 @@ void burst(const glm::vec3& position, ShellType type, const glm::vec3& color) {
             addSpark(position, dir * randomFloat(13.0f, 17.0f), color * randomFloat(1.3f, 2.0f),
                      randomFloat(0.35f, 0.50f), randomFloat(1.8f, 2.5f), 0.4f, 3.0f);
         }
+    } else if (type == ShellType::Recursive) {
+        // A wide, slow sphere.  One in eight stars gets a fuse; when it burns
+        // down, that star turns into its own little burst in place.
+        const uint32_t shellId = gNextShellId++;
+        const int count = randomInt(360, 420);
+        for (int i = 0; i < count; ++i) {
+            const glm::vec3 dir = randomDirection();
+            Particle* spark = addSpark(
+                position, dir * randomFloat(13.0f, 19.0f),
+                color * randomFloat(1.1f, 1.9f) + glm::vec3(randomFloat(0.0f, 0.25f)),
+                randomFloat(0.32f, 0.45f), randomFloat(2.8f, 3.8f), 0.42f, 2.0f);
+            if (spark != nullptr) {
+                spark->shellId = shellId;
+            }
+            if (spark != nullptr && i % 8 == 0) {
+                // Every split leaves room for one more recursion; only some of
+                // the children actually take it (see emitSplit()).
+                spark->splitGen = 2;
+                spark->fuse = randomFloat(0.80f, 1.10f) + glm::length(spark->velocity) * 0.01f;
+            }
+        }
+        gRecursiveShells.push_back({shellId, position, 4.0f});
     } else {
         const glm::vec3 second = glm::mix(color, glm::vec3(1.0f) - color, 0.6f);
         const int count = randomInt(450, 620);
@@ -616,7 +612,38 @@ void burst(const glm::vec3& position, ShellType type, const glm::vec3& color) {
         }
     }
     addLight(position, color, 100.0f, 0.9f);
-    playBoom();
+    audioPlayBoom(position);
+}
+
+int activeRecursiveShells() {
+    int count = static_cast<int>(gRecursiveShells.size());
+    for (const Rocket& rocket : gRockets) {
+        if (rocket.type == ShellType::Recursive) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void updateRecursiveShells(float dt) {
+    for (size_t i = 0; i < gRecursiveShells.size();) {
+        gRecursiveShells[i].life -= dt;
+        if (gRecursiveShells[i].life <= 0.0f) {
+            gRecursiveShells[i] = gRecursiveShells.back();
+            gRecursiveShells.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
+
+RecursiveShellState* findRecursiveShell(uint32_t id) {
+    for (RecursiveShellState& shell : gRecursiveShells) {
+        if (shell.id == id) {
+            return &shell;
+        }
+    }
+    return nullptr;
 }
 
 void launchRocket() {
@@ -624,7 +651,12 @@ void launchRocket() {
     rocket.position = glm::vec3(randomFloat(-38.0f, 38.0f), 0.0f, randomFloat(-38.0f, 38.0f));
     rocket.velocity = glm::vec3(randomFloat(-2.0f, 2.0f), randomFloat(31.0f, 37.0f),
                                 randomFloat(-2.0f, 2.0f));
-    rocket.type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Count) - 1));
+    ShellType type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Count) - 1));
+    if (type == ShellType::Recursive && activeRecursiveShells() >= 2) {
+        // Two recursive shells already own a big chunk of the particle budget.
+        type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Recursive) - 1));
+    }
+    rocket.type = type;
     rocket.color = kPalette[randomInt(0, kPaletteSize - 1)];
     gRockets.push_back(rocket);
 }
@@ -651,18 +683,72 @@ void updateRockets(float dt) {
     }
 }
 
+void emitSplit(const PendingSplit& split) {
+    const int childGen = static_cast<int>(split.splitGen) - 1;
+    const int count = randomInt(20, 28);
+    const glm::vec3 gold(1.0f, 0.70f, 0.30f);
+    const glm::vec3 baseColor = glm::mix(split.color, gold, 0.35f);
+
+    for (int i = 0; i < count; ++i) {
+        const glm::vec3 dir = randomDirection();
+        Particle* child = addSpark(
+            split.position + dir * randomFloat(0.2f, 0.6f),
+            split.velocity * 0.35f + dir * randomFloat(4.0f, 8.0f),
+            baseColor * randomFloat(0.70f, 1.05f) + glm::vec3(randomFloat(0.0f, 0.10f)),
+            randomFloat(0.15f, 0.22f), randomFloat(0.9f, 1.4f), 0.7f, 4.5f);
+        if (child == nullptr) {
+            break;
+        }
+        child->shellId = split.shellId;
+        if (childGen > 0 && randomFloat(0.0f, 1.0f) < 0.10f) {
+            child->splitGen = static_cast<uint8_t>(childGen);
+            child->fuse = randomFloat(0.35f, 0.70f);
+        }
+    }
+}
+
 void updateParticles(float dt) {
+    gPendingSplits.clear();
+
     for (size_t i = 0; i < gParticles.size();) {
         Particle& p = gParticles[i];
         p.velocity *= std::exp(-p.drag * dt);
         p.velocity.y -= p.gravity * dt;
         p.position += p.velocity * dt;
         p.life -= dt;
+
+        if (p.life > 0.0f && p.fuse > 0.0f) {
+            p.fuse -= dt;
+            if (p.fuse <= 0.0f) {
+                gPendingSplits.push_back({p.position, p.velocity, p.color, p.splitGen, p.shellId});
+                p.life = 0.0f; // the parent star is consumed by its own burst
+            }
+        }
+
         if (p.life <= 0.0f) {
             gParticles[i] = gParticles.back();
             gParticles.pop_back();
         } else {
             ++i;
+        }
+    }
+
+    // Spawning while iterating would invalidate references and process the new
+    // particles in the same frame, so splits are collected and emitted here.
+    for (const PendingSplit& split : gPendingSplits) {
+        emitSplit(split);
+
+        RecursiveShellState* shell = findRecursiveShell(split.shellId);
+        if (shell == nullptr) {
+            continue;
+        }
+        // One accent per shell and layer, not one per bursting star.
+        if (split.splitGen == 2 && !shell->playedFirstSplit) {
+            shell->playedFirstSplit = true;
+            audioPlaySplit(1, shell->center);
+        } else if (split.splitGen == 1 && !shell->playedSecondSplit) {
+            shell->playedSecondSplit = true;
+            audioPlaySplit(2, shell->center);
         }
     }
 }
@@ -954,7 +1040,7 @@ int main() {
     }
 
     setupGL();
-    buildBoom();
+    audioInit();
 
     // A small opening salvo so the first seconds are not empty.
     launchRocket();
@@ -968,16 +1054,22 @@ int main() {
         previous = now;
         gTime += dt;
 
+        // Pan is computed from where the camera is looking this frame.
+        audioSetListener(cameraPosition(), cameraRight());
+
         updateParticles(dt);
         updateRockets(dt);
         updateLights(dt);
+        updateRecursiveShells(dt);
         updateAutoLaunch(dt);
+        audioUpdate();
         render(window);
 
         glfwSwapBuffers(window);
         glfwPollEvents();
     }
 
+    audioShutdown();
     destroyTargets();
     glfwDestroyWindow(window);
     glfwTerminate();
