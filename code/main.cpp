@@ -27,6 +27,7 @@
 #include "shaders.h"
 #include "audio.h"
 #include "smoke.h"
+#include "sysu_emblem.h"
 
 namespace {
 
@@ -116,7 +117,7 @@ constexpr float kRocketGravity = 14.0f;
 constexpr int kMaxParticles = 20000;
 constexpr int kMaxLights = 8;
 
-std::mt19937 gRng(20261212u);
+std::mt19937 gRng(std::random_device{}());
 
 float randomFloat(float a, float b) {
     return std::uniform_real_distribution<float>(a, b)(gRng);
@@ -530,7 +531,7 @@ struct Instance {
     float phase;
 };
 
-enum class ShellType { Peony, Willow, Ring, Chrysanthemum, Recursive, Count };
+enum class ShellType { Peony, Willow, Ring, Chrysanthemum, Recursive, Sysu, Count };
 
 struct Rocket {
     glm::vec3 position{0.0f};
@@ -620,9 +621,34 @@ void addLight(const glm::vec3& position, const glm::vec3& color, float intensity
 // ---------------------------------------------------------------------------
 // Shells
 // ---------------------------------------------------------------------------
-void burst(const glm::vec3& position, ShellType type, const glm::vec3& color) {
+void burstSysu(const glm::vec3& position, const glm::vec3& color) {
+    // Freeze the camera plane at burst time. Equal drag and gravity preserve
+    // the shape as it expands and falls.
+    const glm::vec3 right = cameraRight();
+    const glm::vec3 up = glm::cross(right, glm::normalize(gTarget - cameraPosition()));
+    constexpr float center = (kEmblemSize - 1) * 0.5f;
+    const int budget = std::min(kEmblemSparks, kMaxParticles - static_cast<int>(gParticles.size()));
+    int accumulator = 0;
+    for (int y = 0; y < kEmblemSize; ++y) {
+        for (int x = 0; x < kEmblemSize; ++x) {
+            if (!(kEmblemRows[y][x / 64] & (1ULL << (x % 64)))) continue;
+            // Thin the entire pattern evenly if the particle pool is nearly full.
+            accumulator += budget;
+            if (accumulator < kEmblemSparks) continue;
+            accumulator -= kEmblemSparks;
+            const glm::vec3 offset = right * (x - center) + up * (center - y);
+            addSpark(position, offset * (22.0f / center), color * randomFloat(1.4f, 2.0f),
+                     0.32f, randomFloat(2.3f, 2.9f), 1.05f, 1.6f);
+        }
+    }
+}
+
+void burst(const glm::vec3& position, ShellType type, glm::vec3 color) {
     glm::vec3 ringNormal(0.0f);
-    if (type == ShellType::Peony) {
+    if (type == ShellType::Sysu) {
+        color = glm::vec3(0.08f, 1.0f, 0.42f);
+        burstSysu(position, color);
+    } else if (type == ShellType::Peony) {
         const int count = randomInt(380, 520);
         for (int i = 0; i < count; ++i) {
             const glm::vec3 dir = randomDirection();
@@ -725,12 +751,12 @@ RecursiveShellState* findRecursiveShell(uint32_t id) {
 }
 
 ShellType pickShellType() {
-    ShellType type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Count) - 1));
-    if (type == ShellType::Recursive && activeRecursiveShells() >= 2) {
-        // Two recursive shells already own a big chunk of the particle budget.
-        type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Recursive) - 1));
-    }
-    return type;
+    constexpr int kSysuChancePercent = 10;
+    if (randomInt(1, 100) <= kSysuChancePercent) return ShellType::Sysu;
+
+    const ShellType last = activeRecursiveShells() >= 2
+        ? ShellType::Chrysanthemum : ShellType::Recursive;
+    return static_cast<ShellType>(randomInt(0, static_cast<int>(last)));
 }
 
 void launchRocket() {
