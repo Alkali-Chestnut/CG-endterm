@@ -77,6 +77,84 @@ void main() {
 }
 )";
 
+const char* kSmokeVert = R"(
+#version 330 core
+layout(location = 0) in vec2 aCorner;
+layout(location = 1) in vec4 aCenterRadius;
+layout(location = 2) in vec4 aTintOpacity;
+layout(location = 3) in vec3 aAngleOffset;
+uniform mat4 uView;
+uniform mat4 uProj;
+out vec3 vWorld;
+out vec2 vCorner;
+out vec2 vUV;
+out vec4 vTintOpacity;
+
+void main() {
+    float c = cos(aAngleOffset.x), s = sin(aAngleOffset.x);
+    vCorner = mat2(c, s, -s, c) * aCorner;
+    vWorld = aCenterRadius.xyz + transpose(mat3(uView)) * vec3(vCorner * aCenterRadius.w, 0.0);
+    vUV = 0.5 + 0.38 * aCorner + aAngleOffset.yz;
+    vTintOpacity = aTintOpacity;
+    gl_Position = uProj * uView * vec4(vWorld, 1.0);
+}
+)";
+
+const char* kSmokeFrag = R"(
+#version 330 core
+in vec3 vWorld;
+in vec2 vCorner;
+in vec2 vUV;
+in vec4 vTintOpacity;
+out vec4 FragColor;
+uniform mat4 uView;
+uniform sampler2D uNoise;
+uniform vec3 uCam;
+uniform int uLightCount;
+uniform vec3 uLightPos[8];
+uniform vec3 uLightColor[8];
+
+void main() {
+    float r2 = dot(vCorner, vCorner);
+    if (r2 >= 1.0) discard;
+    float n1 = texture(uNoise, vUV).r;
+    float n2 = texture(uNoise, vUV * 2.15 + vec2(0.37, 0.61)).r;
+    float fbm = n1 * 0.68 + n2 * 0.32;
+    float radial = 1.0 - smoothstep(0.05, 1.0, r2);
+    float cloud = smoothstep(0.14, 0.68, fbm * (0.48 + 0.95 * radial)) * radial;
+    float alpha = clamp(cloud * vTintOpacity.a, 0.0, 0.92);
+    if (alpha < 0.002) discard;
+
+    // Perturb spherical billboard normal with FBM detail for billowy volume relief.
+    vec2 nGrad = vec2(dFdx(fbm), dFdy(fbm)) * 18.0;
+    vec3 localN = normalize(vec3(vCorner * 0.9 + clamp(nGrad, -0.45, 0.45),
+                                 sqrt(max(0.02, 1.0 - r2))));
+    vec3 N = transpose(mat3(uView)) * localN;
+    vec3 V = normalize(uCam - vWorld);
+
+    // Self-shadowing approximation: thicker core absorbs slightly more, edges catch silver lining.
+    float thickness = clamp(cloud * 1.15, 0.0, 1.0);
+    float edgeTrans = pow(1.0 - thickness, 1.6);
+
+    vec3 light = vec3(0.0);
+    for (int i = 0; i < uLightCount; ++i) {
+        vec3 delta = uLightPos[i] - vWorld;
+        float d2 = dot(delta, delta);
+        vec3 L = delta * inversesqrt(max(0.001, d2));
+        float wrap = max(0.0, (dot(N, L) + 0.65) / 1.65);
+        float forward = pow(max(0.0, dot(-L, V)), 4.0);
+        float scatter = 0.14 + wrap * (0.72 + 0.45 * thickness) +
+                        forward * (0.55 + 0.85 * edgeTrans + 0.35 * r2);
+        light += uLightColor[i] * scatter / (26.0 + 0.45 * d2);
+    }
+    // Compress all channels together to preserve vivid firework hue below bloom onset.
+    float peak = max(light.r, max(light.g, light.b));
+    vec3 ambient = mix(vec3(0.026, 0.034, 0.052), vec3(0.048, 0.058, 0.084), 0.35 + 0.65 * (1.0 - thickness));
+    vec3 color = ambient + light / (1.0 + 1.15 * peak);
+    FragColor = vec4(color * vTintOpacity.rgb, alpha);
+}
+)";
+
 const char* kParticleVert = R"(
 #version 330 core
 layout(location = 0) in vec2 aCorner;

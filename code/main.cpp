@@ -26,6 +26,7 @@
 
 #include "shaders.h"
 #include "audio.h"
+#include "smoke.h"
 
 namespace {
 
@@ -188,6 +189,7 @@ glm::vec3 gTarget(0.0f, 33.0f, 0.0f);
 float gYaw = 18.0f;
 float gPitch = 2.0f;
 float gDistance = 74.0f;
+bool gShowSmoke = true;
 bool gDragging = false;
 double gLastMouseX = 0.0;
 double gLastMouseY = 0.0;
@@ -619,6 +621,7 @@ void addLight(const glm::vec3& position, const glm::vec3& color, float intensity
 // Shells
 // ---------------------------------------------------------------------------
 void burst(const glm::vec3& position, ShellType type, const glm::vec3& color) {
+    glm::vec3 ringNormal(0.0f);
     if (type == ShellType::Peony) {
         const int count = randomInt(380, 520);
         for (int i = 0; i < count; ++i) {
@@ -639,6 +642,7 @@ void burst(const glm::vec3& position, ShellType type, const glm::vec3& color) {
         }
     } else if (type == ShellType::Ring) {
         const glm::vec3 normal = randomDirection();
+        ringNormal = normal;
         const glm::vec3 helper =
             std::abs(normal.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
         const glm::vec3 axisU = glm::normalize(glm::cross(normal, helper));
@@ -685,6 +689,7 @@ void burst(const glm::vec3& position, ShellType type, const glm::vec3& color) {
         }
     }
     addLight(position, color, 100.0f, 0.9f);
+    smokeBurst(position, color, ringNormal);
     audioPlayBoom(position);
 }
 
@@ -758,6 +763,7 @@ void updateRockets(float dt) {
         rocket.trailTimer -= dt;
         if (rocket.trailTimer <= 0.0f) {
             rocket.trailTimer = 0.025f;
+            smokeTrail(rocket.position);
             addSpark(rocket.position, glm::vec3(0.0f, -2.0f, 0.0f),
                      glm::vec3(1.0f, 0.75f, 0.35f) * randomFloat(1.2f, 2.0f),
                      randomFloat(0.10f, 0.18f), randomFloat(0.25f, 0.5f), 1.0f, 2.0f);
@@ -772,6 +778,7 @@ void updateRockets(float dt) {
 }
 
 void emitSplit(const PendingSplit& split) {
+    smokeSplit(split.position, split.color);
     const int childGen = static_cast<int>(split.splitGen) - 1;
     const int count = randomInt(20, 28);
     const glm::vec3 gold(1.0f, 0.70f, 0.30f);
@@ -930,7 +937,69 @@ void createParticleGeometry() {
     glBindVertexArray(0);
 }
 
+GLuint gSmokeProgram = 0;
+GLuint gSmokeVao = 0;
+GLuint gSmokeVbo = 0;
+GLuint gSmokeTexture = 0;
+
+void createSmokeGeometry() {
+    glGenVertexArrays(1, &gSmokeVao);
+    glBindVertexArray(gSmokeVao);
+    glBindBuffer(GL_ARRAY_BUFFER, gParticleQuadVbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 2, nullptr);
+    glGenBuffers(1, &gSmokeVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, gSmokeVbo);
+    auto attribute = [](GLuint index, GLint count, size_t offset) {
+        glEnableVertexAttribArray(index);
+        glVertexAttribPointer(index, count, GL_FLOAT, GL_FALSE, sizeof(SmokeInstance),
+                              reinterpret_cast<const void*>(offset));
+        glVertexAttribDivisor(index, 1);
+    };
+    attribute(1, 4, offsetof(SmokeInstance, centerRadius));
+    attribute(2, 4, offsetof(SmokeInstance, tintOpacity));
+    attribute(3, 3, offsetof(SmokeInstance, angleOffset));
+    glBindVertexArray(0);
+
+    constexpr int size = 256;
+    std::vector<unsigned char> pixels(size * size);
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const glm::vec2 uv = (glm::vec2(x, y) + 0.5f) / float(size);
+            float noise = 0.0f;
+            float weight = 0.52f;
+            float norm = 0.0f;
+            for (int octave = 0; octave < 5; ++octave) {
+                const int period = 4 << octave;
+                const glm::vec2 q = uv * float(period);
+                const glm::ivec2 b = glm::ivec2(glm::floor(q));
+                const glm::vec2 t = glm::smoothstep(glm::vec2(0.0f), glm::vec2(1.0f), glm::fract(q));
+                const int x0 = ((b.x % period) + period) % period;
+                const int x1 = (x0 + 1) % period;
+                const int y0 = ((b.y % period) + period) % period;
+                const int y1 = (y0 + 1) % period;
+                const float r0 = glm::mix(hash01(x0, y0, octave), hash01(x1, y0, octave), t.x);
+                const float r1 = glm::mix(hash01(x0, y1, octave), hash01(x1, y1, octave), t.x);
+                noise += weight * glm::mix(r0, r1, t.y);
+                norm += weight;
+                weight *= 0.5f;
+            }
+            const float value = glm::clamp(noise / norm, 0.0f, 1.0f);
+            pixels[static_cast<size_t>(y) * size + x] =
+                static_cast<unsigned char>(255.0f * glm::smoothstep(0.18f, 0.84f, value));
+        }
+    }
+    glGenTextures(1, &gSmokeTexture);
+    glBindTexture(GL_TEXTURE_2D, gSmokeTexture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, size, size, 0, GL_RED, GL_UNSIGNED_BYTE, pixels.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+}
+
 void setupGL() {
+    gSmokeProgram = createProgram(kSmokeVert, kSmokeFrag);
     gSkyProgram = createProgram(kFullscreenVert, kSkyFrag);
     gGroundProgram = createProgram(kGroundVert, kGroundFrag);
     gParticleProgram = createProgram(kParticleVert, kParticleFrag);
@@ -942,6 +1011,7 @@ void setupGL() {
     gGroundVao = createGroundMesh(gGroundVertexCount);
     glGenVertexArrays(1, &gFullscreenVao);
     createParticleGeometry();
+    createSmokeGeometry();
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +1020,24 @@ void setupGL() {
 void drawFullscreen() {
     glBindVertexArray(gFullscreenVao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void setLights(GLuint program) {
+    const int lightCount = static_cast<int>(gLights.size());
+    glUniform1i(glGetUniformLocation(program, "uLightCount"), lightCount);
+    if (lightCount > 0) {
+        glm::vec3 positions[kMaxLights];
+        glm::vec3 colors[kMaxLights];
+        for (int i = 0; i < lightCount; ++i) {
+            positions[i] = gLights[static_cast<size_t>(i)].position;
+            colors[i] = gLights[static_cast<size_t>(i)].color *
+                        gLights[static_cast<size_t>(i)].intensity;
+        }
+        glUniform3fv(glGetUniformLocation(program, "uLightPos"), lightCount,
+                     &positions[0].x);
+        glUniform3fv(glGetUniformLocation(program, "uLightColor"), lightCount,
+                     &colors[0].x);
+    }
 }
 
 void render(GLFWwindow* window) {
@@ -992,23 +1080,33 @@ void render(GLFWwindow* window) {
     setMat4(gGroundProgram, "uViewProj", viewProjection);
     setVec3(gGroundProgram, "uCam", camera);
     glUniform1f(glGetUniformLocation(gGroundProgram, "uRadius"), kGroundRadius);
-    const int lightCount = static_cast<int>(gLights.size());
-    glUniform1i(glGetUniformLocation(gGroundProgram, "uLightCount"), lightCount);
-    if (lightCount > 0) {
-        glm::vec3 positions[kMaxLights];
-        glm::vec3 colors[kMaxLights];
-        for (int i = 0; i < lightCount; ++i) {
-            positions[i] = gLights[static_cast<size_t>(i)].position;
-            colors[i] = gLights[static_cast<size_t>(i)].color *
-                        gLights[static_cast<size_t>(i)].intensity;
-        }
-        glUniform3fv(glGetUniformLocation(gGroundProgram, "uLightPos"), lightCount,
-                     &positions[0].x);
-        glUniform3fv(glGetUniformLocation(gGroundProgram, "uLightColor"), lightCount,
-                     &colors[0].x);
-    }
+    setLights(gGroundProgram);
     glBindVertexArray(gGroundVao);
     glDrawArrays(GL_TRIANGLES, 0, gGroundVertexCount);
+
+    // Depth-test against the ground, leaving the depth buffer intact for sparks.
+    if (gShowSmoke) {
+        const auto& smoke = smokeInstances(camera);
+        if (!smoke.empty()) {
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(gSmokeProgram);
+            setMat4(gSmokeProgram, "uView", view);
+            setMat4(gSmokeProgram, "uProj", projection);
+            setVec3(gSmokeProgram, "uCam", camera);
+            setLights(gSmokeProgram);
+            bindTexture(GL_TEXTURE_2D, gSmokeTexture, 0);
+            glUniform1i(glGetUniformLocation(gSmokeProgram, "uNoise"), 0);
+            glBindBuffer(GL_ARRAY_BUFFER, gSmokeVbo);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(smoke.size() * sizeof(SmokeInstance)),
+                         smoke.data(), GL_STREAM_DRAW);
+            glBindVertexArray(gSmokeVao);
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<GLsizei>(smoke.size()));
+            glDisable(GL_BLEND);
+            glDepthMask(GL_TRUE);
+        }
+    }
 
     // Particles.
     gInstances.clear();
@@ -1120,6 +1218,9 @@ int main() {
     glfwSetMouseButtonCallback(window, mouseButtonCallback);
     glfwSetCursorPosCallback(window, cursorCallback);
     glfwSetScrollCallback(window, scrollCallback);
+    glfwSetKeyCallback(window, [](GLFWwindow*, int key, int, int action, int) {
+        if (key == GLFW_KEY_S && action == GLFW_PRESS) gShowSmoke = !gShowSmoke;
+    });
 
     if (!loadGL()) {
         glfwDestroyWindow(window);
@@ -1128,6 +1229,7 @@ int main() {
     }
 
     setupGL();
+    smokeReset();
     audioInit();
 
     // A small opening salvo so the first seconds are not empty.
@@ -1147,6 +1249,7 @@ int main() {
 
         updateParticles(dt);
         updateRockets(dt);
+        smokeUpdate(dt);
         updateLights(dt);
         updateRecursiveShells(dt);
         updateAutoLaunch(dt);
