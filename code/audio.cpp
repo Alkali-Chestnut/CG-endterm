@@ -6,8 +6,8 @@
 //
 // A recursive shell gets exactly one accent per recursion layer rather than a
 // stream of crackle pops.  Layer 1 is a deep, round burst; layer 2 is a
-// shorter, drier, mid-frequency answer.  Different shells still overlap
-// naturally through the mixer.
+// shorter, darker, heavier answer.  Different shells still overlap naturally
+// through the mixer.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -134,7 +134,7 @@ Sound makeBoom(int variant) {
 
 Sound makeSplitSound(int layer, int variant) {
     // One compact accent, not a texture.  Layer 1 is low and round with a few
-    // soft inner pops; layer 2 is shorter and drier with mid-frequency ticks.
+    // soft inner thumps; layer 2 is shorter and heavier with dark, low ticks.
     const bool firstLayer = layer == 1;
     const float duration = firstLayer ? 1.30f : 1.10f;
     const int count = static_cast<int>(duration * kSampleRate);
@@ -142,13 +142,13 @@ Sound makeSplitSound(int layer, int variant) {
 
     uint32_t noiseState = 0xA341316Cu + 9176u * static_cast<uint32_t>(layer * 4 + variant);
 
-    const float lowCorner = firstLayer ? 0.035f : 0.040f;   // ~250 / 280 Hz
-    const float highCorner = firstLayer ? 0.20f : 0.17f;    // ~1400 / 1200 Hz
-    const float bodyDecay = firstLayer ? 3.0f : 3.3f;
-    const float bodyGain = firstLayer ? 0.65f : 0.55f;
-    const float thumpFrequency = (firstLayer ? 78.0f : 92.0f) + 5.0f * static_cast<float>(variant);
-    const float thumpDecay = firstLayer ? 7.5f : 9.0f;
-    const float thumpGain = firstLayer ? 0.55f : 0.38f;
+    const float lowCorner = firstLayer ? 0.030f : 0.032f;   // ~210 / 225 Hz
+    const float highCorner = firstLayer ? 0.11f : 0.10f;    // ~770 / 700 Hz
+    const float bodyDecay = firstLayer ? 2.6f : 2.9f;
+    const float bodyGain = firstLayer ? 0.78f : 0.68f;
+    const float thumpFrequency = (firstLayer ? 70.0f : 80.0f) + 4.0f * static_cast<float>(variant);
+    const float thumpDecay = firstLayer ? 6.0f : 7.2f;
+    const float thumpGain = firstLayer ? 0.62f : 0.48f;
 
     float lowBand = 0.0f;
     float highBand = 0.0f;
@@ -167,7 +167,7 @@ Sound makeSplitSound(int layer, int variant) {
         samples[static_cast<size_t>(i)] += body * bodyGain * std::exp(-bodyDecay * t) + thump;
     }
 
-    // A handful of soft pops baked into the accent, spread over the long tail.
+    // A handful of low, soft thumps baked into the accent, spread over the long tail.
     const int events = 5;
     for (int e = 0; e < events; ++e) {
         const float startTime =
@@ -175,15 +175,15 @@ Sound makeSplitSound(int layer, int variant) {
                         : 0.03f + 0.085f * static_cast<float>(e)) +
             randomFloat(-0.008f, 0.008f);
         int start = std::clamp(static_cast<int>(startTime * kSampleRate), 0, count - 1);
-        int length = static_cast<int>((firstLayer ? 0.11f : 0.08f) * kSampleRate);
+        int length = static_cast<int>((firstLayer ? 0.13f : 0.10f) * kSampleRate);
         length = std::min(length, count - start);
 
         const float frequency =
-            (firstLayer ? 140.0f + 30.0f * static_cast<float>(e)
-                        : 240.0f + 45.0f * static_cast<float>(e)) +
-            4.0f * static_cast<float>(variant);
-        const float amplitude = firstLayer ? 0.30f : 0.18f;
-        const float decay = firstLayer ? 35.0f : 50.0f;
+            (firstLayer ? 95.0f + 20.0f * static_cast<float>(e)
+                        : 110.0f + 22.0f * static_cast<float>(e)) +
+            3.0f * static_cast<float>(variant);
+        const float amplitude = firstLayer ? 0.32f : 0.22f;
+        const float decay = firstLayer ? 26.0f : 38.0f;
 
         float phase = 0.0f;
         float low = 0.0f;
@@ -191,13 +191,13 @@ Sound makeSplitSound(int layer, int variant) {
         for (int i = 0; i < length; ++i) {
             const float t = static_cast<float>(i) / kSampleRate;
             const float noise = randomNoise(noiseState);
-            low += (noise - low) * 0.10f;   // ~700 Hz
-            high += (noise - high) * 0.30f; // ~2100 Hz
+            low += (noise - low) * 0.08f;   // ~560 Hz
+            high += (noise - high) * 0.18f; // ~1260 Hz
             const float band = high - low;
 
             phase += kTwoPi * frequency / kSampleRate;
             float value =
-                (0.55f * std::sin(phase) + 0.45f * band) * std::exp(-decay * t) * amplitude;
+                (0.72f * std::sin(phase) + 0.28f * band) * std::exp(-decay * t) * amplitude;
             value *= std::min(1.0f, static_cast<float>(length - i) / 64.0f);
             samples[static_cast<size_t>(start + i)] += value;
         }
