@@ -1,8 +1,8 @@
 // Fireworks - a compact CPU particle system with OpenGL 3.3.
 //
 // The show runs by itself: every few seconds it launches one to three random
-// shells, each bursting into a random style.  The only interaction is moving
-// the camera (left-drag to orbit, wheel to zoom).
+// shells, each bursting into a random style.  Move the camera with left-drag
+// (orbit) and the wheel (zoom); right-click launches a shell where you aim.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -111,6 +111,7 @@ bool loadGL() {
 // ---------------------------------------------------------------------------
 constexpr float kPi = 3.14159265358979f;
 constexpr float kGroundRadius = 8000.0f;
+constexpr float kRocketGravity = 14.0f;
 constexpr int kMaxParticles = 20000;
 constexpr int kMaxLights = 8;
 
@@ -209,13 +210,85 @@ glm::vec3 cameraRight() {
     return glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
 }
 
+// Unproject a screen-space click into a world point on a horizontal plane, so a
+// right-click launches a shell exactly where the player aims.  A click aimed at
+// the sky bursts where the ray crosses the burst-height plane; a click aimed at
+// the ground bursts straight above that spot.
+bool pickBurstPoint(GLFWwindow* window, glm::vec3& out) {
+    double cursorX = 0.0;
+    double cursorY = 0.0;
+    glfwGetCursorPos(window, &cursorX, &cursorY);
+
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(window, &width, &height);
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+
+    const float ndcX = 2.0f * static_cast<float>(cursorX) / static_cast<float>(width) - 1.0f;
+    const float ndcY = 1.0f - 2.0f * static_cast<float>(cursorY) / static_cast<float>(height);
+
+    const glm::mat4 view =
+        glm::lookAt(cameraPosition(), gTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 projection = glm::perspective(
+        glm::radians(50.0f), static_cast<float>(width) / static_cast<float>(height), 0.5f, 3000.0f);
+    const glm::mat4 inverseViewProjection = glm::inverse(projection * view);
+
+    const glm::vec4 nearPoint = inverseViewProjection * glm::vec4(ndcX, ndcY, -1.0f, 1.0f);
+    const glm::vec4 farPoint = inverseViewProjection * glm::vec4(ndcX, ndcY, 1.0f, 1.0f);
+    const glm::vec3 origin = glm::vec3(nearPoint) / nearPoint.w;
+    const glm::vec3 direction = glm::normalize(glm::vec3(farPoint) / farPoint.w - origin);
+
+    if (std::abs(direction.y) < 1e-4f) {
+        return false; // the ray runs along the horizon, no usable target
+    }
+
+    constexpr float kBurstHeight = 40.0f;
+    constexpr float kPlayRadius = 40.0f;
+
+    glm::vec3 target{0.0f};
+    if (direction.y > 0.0f) {
+        // Aiming up: burst where the ray crosses the burst-height plane.
+        const float t = (kBurstHeight - origin.y) / direction.y;
+        if (t < 0.0f) {
+            return false;
+        }
+        target = origin + direction * t;
+    } else {
+        // Aiming down: burst straight above the spot the ray hits at ground level.
+        const float t = (0.0f - origin.y) / direction.y;
+        if (t < 0.0f) {
+            return false;
+        }
+        target = origin + direction * t;
+        target.y = kBurstHeight;
+    }
+
+    const float horizontal = glm::length(glm::vec2(target.x, target.z));
+    if (horizontal > kPlayRadius) {
+        target.x *= kPlayRadius / horizontal;
+        target.z *= kPlayRadius / horizontal;
+    }
+    out = target;
+    return true;
+}
+
+void launchRocketAt(const glm::vec3& burstPos);
+
 void mouseButtonCallback(GLFWwindow* window, int button, int action, int /*mods*/) {
-    if (button != GLFW_MOUSE_BUTTON_LEFT) {
+    if (button == GLFW_MOUSE_BUTTON_LEFT) {
+        gDragging = action == GLFW_PRESS;
+        if (gDragging) {
+            glfwGetCursorPos(window, &gLastMouseX, &gLastMouseY);
+        }
         return;
     }
-    gDragging = action == GLFW_PRESS;
-    if (gDragging) {
-        glfwGetCursorPos(window, &gLastMouseX, &gLastMouseY);
+    if (button == GLFW_MOUSE_BUTTON_RIGHT && action == GLFW_PRESS) {
+        glm::vec3 target;
+        if (pickBurstPoint(window, target)) {
+            launchRocketAt(target);
+        }
     }
 }
 
@@ -646,17 +719,32 @@ RecursiveShellState* findRecursiveShell(uint32_t id) {
     return nullptr;
 }
 
-void launchRocket() {
-    Rocket rocket;
-    rocket.position = glm::vec3(randomFloat(-38.0f, 38.0f), 0.0f, randomFloat(-38.0f, 38.0f));
-    rocket.velocity = glm::vec3(randomFloat(-2.0f, 2.0f), randomFloat(31.0f, 37.0f),
-                                randomFloat(-2.0f, 2.0f));
+ShellType pickShellType() {
     ShellType type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Count) - 1));
     if (type == ShellType::Recursive && activeRecursiveShells() >= 2) {
         // Two recursive shells already own a big chunk of the particle budget.
         type = static_cast<ShellType>(randomInt(0, static_cast<int>(ShellType::Recursive) - 1));
     }
-    rocket.type = type;
+    return type;
+}
+
+void launchRocket() {
+    Rocket rocket;
+    rocket.position = glm::vec3(randomFloat(-38.0f, 38.0f), 0.0f, randomFloat(-38.0f, 38.0f));
+    rocket.velocity = glm::vec3(randomFloat(-2.0f, 2.0f), randomFloat(31.0f, 37.0f),
+                                randomFloat(-2.0f, 2.0f));
+    rocket.type = pickShellType();
+    rocket.color = kPalette[randomInt(0, kPaletteSize - 1)];
+    gRockets.push_back(rocket);
+}
+
+// Launch a shell that bursts exactly at the aimed point: it rises from directly
+// below that point with just enough speed to apex at the requested height.
+void launchRocketAt(const glm::vec3& burstPos) {
+    Rocket rocket;
+    rocket.position = glm::vec3(burstPos.x, 0.0f, burstPos.z);
+    rocket.velocity = glm::vec3(0.0f, std::sqrt(2.0f * kRocketGravity * burstPos.y), 0.0f);
+    rocket.type = pickShellType();
     rocket.color = kPalette[randomInt(0, kPaletteSize - 1)];
     gRockets.push_back(rocket);
 }
@@ -664,7 +752,7 @@ void launchRocket() {
 void updateRockets(float dt) {
     for (size_t i = gRockets.size(); i-- > 0;) {
         Rocket& rocket = gRockets[i];
-        rocket.velocity.y -= 14.0f * dt;
+        rocket.velocity.y -= kRocketGravity * dt;
         rocket.position += rocket.velocity * dt;
 
         rocket.trailTimer -= dt;
