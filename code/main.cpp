@@ -42,7 +42,7 @@ namespace {
     X(PFNGLDISABLEPROC, glDisable)                                                   \
     X(PFNGLDEPTHFUNCPROC, glDepthFunc)                                               \
     X(PFNGLDEPTHMASKPROC, glDepthMask)                                               \
-    X(PFNGLBLENDFUNCPROC, glBlendFunc)                                               \
+    X(PFNGLBLENDFUNCSEPARATEPROC, glBlendFuncSeparate)                               \
     X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays)                                   \
     X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray)                                   \
     X(PFNGLDELETEVERTEXARRAYSPROC, glDeleteVertexArrays)                             \
@@ -112,6 +112,7 @@ bool loadGL() {
 // Small helpers
 // ---------------------------------------------------------------------------
 constexpr float kPi = 3.14159265358979f;
+constexpr float kFov = 50.0f;
 constexpr float kGroundRadius = 8000.0f;
 constexpr float kRocketGravity = 14.0f;
 constexpr int kMaxParticles = 20000;
@@ -186,17 +187,24 @@ void bindTexture(GLenum target, GLuint texture, int unit) {
 // ---------------------------------------------------------------------------
 // Camera (orbit with the left mouse button, zoom with the wheel)
 // ---------------------------------------------------------------------------
-glm::vec3 gTarget(0.0f, 33.0f, 0.0f);
-float gYaw = 18.0f;
-float gPitch = 2.0f;
-float gDistance = 74.0f;
+constexpr float kDefaultPitch = -6.0f;
+constexpr float kDefaultDistance = 120.0f;
+float gYaw = 0.0f;
+float gPitch = kDefaultPitch;
+float gDistance = kDefaultDistance;
 bool gShowSmoke = true;
 bool gDragging = false;
 double gLastMouseX = 0.0;
 double gLastMouseY = 0.0;
 
+// Zoom from the waterfront panorama towards the centre of the bursts.
+glm::vec3 cameraTarget() {
+    const float wide = glm::smoothstep(45.0f, kDefaultDistance, gDistance);
+    return glm::vec3(0.0f, glm::mix(35.0f, 18.0f, wide), 0.0f);
+}
+
 float minPitchDegrees() {
-    const float ratio = glm::clamp((4.0f - gTarget.y) / gDistance, -1.0f, 1.0f);
+    const float ratio = glm::clamp((4.0f - cameraTarget().y) / gDistance, -1.0f, 1.0f);
     return std::max(glm::degrees(std::asin(ratio)), -85.0f);
 }
 
@@ -205,75 +213,44 @@ glm::vec3 cameraPosition() {
     const float pitchRad = glm::radians(gPitch);
     const glm::vec3 offset(std::cos(pitchRad) * std::sin(yawRad), std::sin(pitchRad),
                            std::cos(pitchRad) * std::cos(yawRad));
-    return gTarget + offset * gDistance;
+    return cameraTarget() + offset * gDistance;
 }
 
 glm::vec3 cameraRight() {
-    const glm::vec3 forward = glm::normalize(gTarget - cameraPosition());
+    const glm::vec3 forward = glm::normalize(cameraTarget() - cameraPosition());
     return glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
 }
 
-// Unproject a screen-space click into a world point on a horizontal plane, so a
-// right-click launches a shell exactly where the player aims.  A click aimed at
-// the sky bursts where the ray crosses the burst-height plane; a click aimed at
-// the ground bursts straight above that spot.
+// The cursor is in window coordinates, even on a HiDPI framebuffer.
 bool pickBurstPoint(GLFWwindow* window, glm::vec3& out) {
-    double cursorX = 0.0;
-    double cursorY = 0.0;
-    glfwGetCursorPos(window, &cursorX, &cursorY);
+    double x, y;
+    int width, height, fbWidth, fbHeight;
+    glfwGetCursorPos(window, &x, &y);
+    glfwGetWindowSize(window, &width, &height);
+    glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
+    if (width <= 0 || height <= 0 || fbWidth <= 0 || fbHeight <= 0) return false;
 
-    int width = 0;
-    int height = 0;
-    glfwGetFramebufferSize(window, &width, &height);
-    if (width <= 0 || height <= 0) {
-        return false;
+    const glm::vec3 target = cameraTarget();
+    const glm::vec3 forward = glm::normalize(target - cameraPosition());
+    const glm::vec3 right = cameraRight();
+    const glm::vec3 up = glm::cross(right, forward);
+    const float halfHeight = gDistance * std::tan(glm::radians(kFov * 0.5f));
+    const float halfWidth = halfHeight * fbWidth / fbHeight;
+
+    // Aim on the plane through the orbit target, parallel to the image.
+    // Unlike a horizontal plane, this also works when looking along the horizon.
+    const float ndcX = static_cast<float>(2.0 * x / width - 1.0);
+    const float ndcY = static_cast<float>(1.0 - 2.0 * y / height);
+    out = target + right * (halfWidth * ndcX) + up * (halfHeight * ndcY);
+
+    // Keep low clicks above the water and wide-window clicks inside the skyline.
+    out.y = glm::clamp(out.y, 16.0f, 76.0f);
+    constexpr float kPlayRadius = 125.0f;
+    const float radius = glm::length(glm::vec2(out.x, out.z));
+    if (radius > kPlayRadius) {
+        out.x *= kPlayRadius / radius;
+        out.z *= kPlayRadius / radius;
     }
-
-    const float ndcX = 2.0f * static_cast<float>(cursorX) / static_cast<float>(width) - 1.0f;
-    const float ndcY = 1.0f - 2.0f * static_cast<float>(cursorY) / static_cast<float>(height);
-
-    const glm::mat4 view =
-        glm::lookAt(cameraPosition(), gTarget, glm::vec3(0.0f, 1.0f, 0.0f));
-    const glm::mat4 projection = glm::perspective(
-        glm::radians(50.0f), static_cast<float>(width) / static_cast<float>(height), 0.5f, 3000.0f);
-    const glm::mat4 inverseViewProjection = glm::inverse(projection * view);
-
-    const glm::vec4 nearPoint = inverseViewProjection * glm::vec4(ndcX, ndcY, -1.0f, 1.0f);
-    const glm::vec4 farPoint = inverseViewProjection * glm::vec4(ndcX, ndcY, 1.0f, 1.0f);
-    const glm::vec3 origin = glm::vec3(nearPoint) / nearPoint.w;
-    const glm::vec3 direction = glm::normalize(glm::vec3(farPoint) / farPoint.w - origin);
-
-    if (std::abs(direction.y) < 1e-4f) {
-        return false; // the ray runs along the horizon, no usable target
-    }
-
-    constexpr float kBurstHeight = 40.0f;
-    constexpr float kPlayRadius = 40.0f;
-
-    glm::vec3 target{0.0f};
-    if (direction.y > 0.0f) {
-        // Aiming up: burst where the ray crosses the burst-height plane.
-        const float t = (kBurstHeight - origin.y) / direction.y;
-        if (t < 0.0f) {
-            return false;
-        }
-        target = origin + direction * t;
-    } else {
-        // Aiming down: burst straight above the spot the ray hits at ground level.
-        const float t = (0.0f - origin.y) / direction.y;
-        if (t < 0.0f) {
-            return false;
-        }
-        target = origin + direction * t;
-        target.y = kBurstHeight;
-    }
-
-    const float horizontal = glm::length(glm::vec2(target.x, target.z));
-    if (horizontal > kPlayRadius) {
-        target.x *= kPlayRadius / horizontal;
-        target.z *= kPlayRadius / horizontal;
-    }
-    out = target;
     return true;
 }
 
@@ -625,7 +602,7 @@ void burstSysu(const glm::vec3& position, const glm::vec3& color) {
     // Freeze the camera plane at burst time. Equal drag and gravity preserve
     // the shape as it expands and falls.
     const glm::vec3 right = cameraRight();
-    const glm::vec3 up = glm::cross(right, glm::normalize(gTarget - cameraPosition()));
+    const glm::vec3 up = glm::cross(right, glm::normalize(cameraTarget() - cameraPosition()));
     constexpr float center = (kEmblemSize - 1) * 0.5f;
     const int budget = std::min(kEmblemSparks, kMaxParticles - static_cast<int>(gParticles.size()));
     int accumulator = 0;
@@ -907,6 +884,7 @@ void updateAutoLaunch(float dt) {
 // ---------------------------------------------------------------------------
 GLuint gSkyProgram = 0;
 GLuint gGroundProgram = 0;
+GLuint gCityProgram = 0;
 GLuint gParticleProgram = 0;
 GLuint gBrightProgram = 0;
 GLuint gBlurProgram = 0;
@@ -1028,6 +1006,7 @@ void setupGL() {
     gSmokeProgram = createProgram(kSmokeVert, kSmokeFrag);
     gSkyProgram = createProgram(kFullscreenVert, kSkyFrag);
     gGroundProgram = createProgram(kGroundVert, kGroundFrag);
+    gCityProgram = createProgram(kCityVert, kCityFrag);
     gParticleProgram = createProgram(kParticleVert, kParticleFrag);
     gBrightProgram = createProgram(kFullscreenVert, kBrightFrag);
     gBlurProgram = createProgram(kFullscreenVert, kBlurFrag);
@@ -1066,6 +1045,21 @@ void setLights(GLuint program) {
     }
 }
 
+void drawSparks(const glm::mat4& view, const glm::mat4& projection) {
+    if (gInstances.empty()) return;
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+    glUseProgram(gParticleProgram);
+    setMat4(gParticleProgram, "uView", view);
+    setMat4(gParticleProgram, "uProj", projection);
+    glUniform1f(glGetUniformLocation(gParticleProgram, "uTime"), gTime);
+    glBindVertexArray(gParticleVao);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<GLsizei>(gInstances.size()));
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+}
+
 void render(GLFWwindow* window) {
     int width = 0;
     int height = 0;
@@ -1075,12 +1069,40 @@ void render(GLFWwindow* window) {
     }
     createTargets(width, height);
 
-    const glm::mat4 view =
-        glm::lookAt(cameraPosition(), gTarget, glm::vec3(0.0f, 1.0f, 0.0f));
-    const glm::mat4 projection =
-        glm::perspective(glm::radians(50.0f), static_cast<float>(width) / height, 0.5f, 3000.0f);
-    const glm::mat4 viewProjection = projection * view;
     const glm::vec3 camera = cameraPosition();
+    const glm::mat4 view = glm::lookAt(camera, cameraTarget(), glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 projection =
+        glm::perspective(glm::radians(kFov), static_cast<float>(width) / height, 0.5f, 3000.0f);
+    const glm::mat4 viewProjection = projection * view;
+    const glm::mat4 invViewProjection = glm::inverse(viewProjection);
+
+    // Upload once for both the glass reflections and the main view.
+    gInstances.clear();
+    for (const Particle& p : gParticles) {
+        Instance instance;
+        instance.position = p.position;
+        instance.velocity = p.velocity;
+        instance.color = p.color;
+        instance.size = p.size;
+        instance.life = p.maxLife > 0.0f ? glm::clamp(p.life / p.maxLife, 0.0f, 1.0f) : 0.0f;
+        instance.phase = p.phase;
+        gInstances.push_back(instance);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, gParticleInstanceVbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(gInstances.size() * sizeof(Instance)),
+                 gInstances.data(), GL_STREAM_DRAW);
+
+    // Bloom has not started yet. Borrow one half-size texture for the glass.
+    const glm::vec3 front = glm::normalize(glm::vec3(camera.x, 0, camera.z));
+    const glm::mat4 sparkView = glm::lookAt(glm::vec3(0), -front, glm::vec3(0, 1, 0));
+    const glm::mat4 sparkProj = glm::ortho(-80.0f, 80.0f, -8.0f, 82.0f, -130.0f, 130.0f);
+    glBindFramebuffer(GL_FRAMEBUFFER, gTargets.bloomFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gTargets.bloom[1], 0);
+    glViewport(0, 0, gTargets.bloomWidth, gTargets.bloomHeight);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST);
+    drawSparks(sparkView, sparkProj);
 
     glBindFramebuffer(GL_FRAMEBUFFER, gTargets.fbo);
     glViewport(0, 0, width, height);
@@ -1088,11 +1110,9 @@ void render(GLFWwindow* window) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     // Sky box.
-    glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
-    glDisable(GL_BLEND);
     glUseProgram(gSkyProgram);
-    setMat4(gSkyProgram, "uInvViewProj", glm::inverse(viewProjection));
+    setMat4(gSkyProgram, "uInvViewProj", invViewProjection);
     setVec3(gSkyProgram, "uCam", camera);
     bindTexture(GL_TEXTURE_CUBE_MAP, gSkyTexture, 0);
     glUniform1i(glGetUniformLocation(gSkyProgram, "uSky"), 0);
@@ -1110,13 +1130,27 @@ void render(GLFWwindow* window) {
     glBindVertexArray(gGroundVao);
     glDrawArrays(GL_TRIANGLES, 0, gGroundVertexCount);
 
-    // Depth-test against the ground, leaving the depth buffer intact for sparks.
+    // Three rings of buildings, each with a smaller rooftop structure.
+    constexpr int kBlocksPerRing = 88;
+    glUseProgram(gCityProgram);
+    setMat4(gCityProgram, "uViewProj", viewProjection);
+    setVec3(gCityProgram, "uCam", camera);
+    glUniform1i(glGetUniformLocation(gCityProgram, "uSky"), 0);
+    glUniform1f(glGetUniformLocation(gCityProgram, "uBlocksPerRing"), kBlocksPerRing);
+    setLights(gCityProgram);
+    setMat4(gCityProgram, "uSparkVP", sparkProj * sparkView);
+    bindTexture(GL_TEXTURE_2D, gTargets.bloom[1], 1);
+    glUniform1i(glGetUniformLocation(gCityProgram, "uSparks"), 1);
+    glBindVertexArray(gFullscreenVao);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, 2 * 5 * 6, 3 * kBlocksPerRing);
+
+    // Preserve the water mask in scene alpha as smoke and sparks blend in.
     if (gShowSmoke) {
         const auto& smoke = smokeInstances(camera);
         if (!smoke.empty()) {
             glDepthMask(GL_FALSE);
             glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             glUseProgram(gSmokeProgram);
             setMat4(gSmokeProgram, "uView", view);
             setMat4(gSmokeProgram, "uProj", projection);
@@ -1134,35 +1168,7 @@ void render(GLFWwindow* window) {
         }
     }
 
-    // Particles.
-    gInstances.clear();
-    for (const Particle& p : gParticles) {
-        Instance instance;
-        instance.position = p.position;
-        instance.velocity = p.velocity;
-        instance.color = p.color;
-        instance.size = p.size;
-        instance.life = p.maxLife > 0.0f ? glm::clamp(p.life / p.maxLife, 0.0f, 1.0f) : 0.0f;
-        instance.phase = p.phase;
-        gInstances.push_back(instance);
-    }
-    if (!gInstances.empty()) {
-        glDepthMask(GL_FALSE);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE);
-        glUseProgram(gParticleProgram);
-        setMat4(gParticleProgram, "uView", view);
-        setMat4(gParticleProgram, "uProj", projection);
-        glUniform1f(glGetUniformLocation(gParticleProgram, "uTime"), gTime);
-        glBindBuffer(GL_ARRAY_BUFFER, gParticleInstanceVbo);
-        glBufferData(GL_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(gInstances.size() * sizeof(Instance)),
-                     gInstances.data(), GL_STREAM_DRAW);
-        glBindVertexArray(gParticleVao);
-        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<GLsizei>(gInstances.size()));
-        glDisable(GL_BLEND);
-        glDepthMask(GL_TRUE);
-    }
+    drawSparks(view, projection);
 
     // Bright pass into the half-resolution bloom buffer.
     glDisable(GL_DEPTH_TEST);
@@ -1198,6 +1204,11 @@ void render(GLFWwindow* window) {
     glUseProgram(gCompositeProgram);
     bindTexture(GL_TEXTURE_2D, gTargets.color, 0);
     bindTexture(GL_TEXTURE_2D, gTargets.bloom[0], 1);
+    const glm::mat4 mirror = glm::scale(glm::mat4(1), glm::vec3(1, -1, 1));
+    setMat4(gCompositeProgram, "uMirror", viewProjection * mirror * invViewProjection);
+    glUniform1f(glGetUniformLocation(gCompositeProgram, "uTime"), gTime);
+    bindTexture(GL_TEXTURE_2D, gSmokeTexture, 2);
+    glUniform1i(glGetUniformLocation(gCompositeProgram, "uNoise"), 2);
     glUniform1i(glGetUniformLocation(gCompositeProgram, "uScene"), 0);
     glUniform1i(glGetUniformLocation(gCompositeProgram, "uBloom"), 1);
     drawFullscreen();
@@ -1245,7 +1256,13 @@ int main() {
     glfwSetCursorPosCallback(window, cursorCallback);
     glfwSetScrollCallback(window, scrollCallback);
     glfwSetKeyCallback(window, [](GLFWwindow*, int key, int, int action, int) {
-        if (key == GLFW_KEY_S && action == GLFW_PRESS) gShowSmoke = !gShowSmoke;
+        if (action != GLFW_PRESS) return;
+        if (key == GLFW_KEY_S) gShowSmoke = !gShowSmoke;
+        if (key == GLFW_KEY_R) {
+            gYaw = 0.0f;
+            gPitch = kDefaultPitch;
+            gDistance = kDefaultDistance;
+        }
     });
 
     if (!loadGL()) {
