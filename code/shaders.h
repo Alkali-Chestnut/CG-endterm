@@ -27,8 +27,8 @@ void main() {
 
     vec3 color = mix(vec3(0.014, 0.020, 0.042), vec3(0.002, 0.005, 0.014),
                      clamp(dir.y, 0.0, 1.0));
-    color += vec3(0.045, 0.030, 0.020) * exp(-abs(dir.y) * 22.0);
-    color += texture(uSky, dir).rgb; // procedural stars
+    color += vec3(0.082, 0.031, 0.040) * exp(-abs(dir.y) * 12.0);
+    color += 0.29 * texture(uSky, dir).rgb; // procedural stars
     FragColor = vec4(color, 1.0);
 }
 )";
@@ -73,7 +73,114 @@ void main() {
 
     float dist = length(uCam - vWorld);
     color = mix(color, vec3(0.025, 0.025, 0.045), smoothstep(250.0, 1400.0, dist));
-    FragColor = vec4(max(color, vec3(0.0)), 1.0);
+    FragColor = vec4(color * 0.28, 0.0); // zero alpha marks water for the composite pass
+}
+)";
+
+const char* kCityVert = R"(
+#version 330 core
+uniform mat4 uViewProj;
+uniform float uBlocksPerRing;
+out vec3 vWorld;
+out vec2 vUV;
+flat out vec3 vBlock; // building id, width, material (-1 roof, 0 wall, 1 glass)
+
+void main() {
+    const vec2 corners[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1),
+                                   vec2(0,0), vec2(1,1), vec2(0,1));
+    const vec2 sides[4] = vec2[](vec2(1,0), vec2(0,1), vec2(-1,0), vec2(0,-1));
+    int face = (gl_VertexID / 6) % 5;
+    vec2 uv = corners[gl_VertexID % 6];
+
+    float id = float(gl_InstanceID);
+    float row = floor(id / uBlocksPerRing);
+    float angle = (id + row * 0.37) * 6.2831853 / uBlocksPerRing;
+    vec2 radial = vec2(sin(angle), -cos(angle));
+    vec3 seed = fract(sin((id + 1.0) * vec3(78.6, 12.3, 56.8)) * 4375.5);
+    float radius = 185.0 + row * 46.0 + seed.x * 12.0;
+    float width = (0.048 + seed.y * 0.020) * radius;
+    float height = 7.0 + row * 10.0 + seed.z * seed.z * (15.0 + 12.0 * row);
+    float glass = step(0.68, seed.y);
+    if (row == 1.0 && gl_InstanceID % 9 == 3) {
+        height = 68.0 + seed.x * 20.0;
+        glass = 1.0;
+    }
+
+    // Keep the centre of the opening shot clear for the fireworks.
+    height *= mix(0.52, 1.0, smoothstep(0.1, 0.75, abs(radial.x)));
+    float base = -8.0;
+    if (gl_VertexID >= 30) {
+        base = height;
+        height += width * (0.10 + 0.36 * seed.x);
+        width *= 0.3 + 0.5 * seed.z;
+    }
+    vec2 n = sides[face % 4];
+    vec2 local = face == 4 ? uv - 0.5 : 0.5 * n + vec2(-n.y, n.x) * (uv.x - 0.5);
+    vec2 pos = radial * (radius + local.y * width) + vec2(-radial.y, radial.x) * local.x * width;
+    vWorld = vec3(pos.x, face == 4 ? height : mix(base, height, uv.y), pos.y);
+    vUV = vec2(uv.x * width, height - vWorld.y);
+    vBlock = vec3(id, width, face == 4 ? -1.0 : glass);
+    gl_Position = uViewProj * vec4(vWorld, 1.0);
+}
+)";
+
+const char* kCityFrag = R"(
+#version 330 core
+in vec3 vWorld;
+in vec2 vUV;
+flat in vec3 vBlock;
+out vec4 FragColor;
+uniform vec3 uCam;
+uniform samplerCube uSky;
+uniform sampler2D uSparks;
+uniform mat4 uSparkVP;
+uniform int uLightCount;
+uniform vec3 uLightPos[8];
+uniform vec3 uLightColor[8];
+
+float hash(vec2 p) {
+    vec3 q = fract(p.xyx * vec3(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+vec3 glassReflection(vec3 ray) {
+    vec3 light = vec3(0.009, 0.024, 0.048) + 0.25 * texture(uSky, ray).rgb;
+    // Intersect the reflected ray with the central plane of the fireworks.
+    float denom = dot(ray.xz, uCam.xz);
+    if (denom > 0.01) {
+        float t = -dot(vWorld.xz, uCam.xz) / denom;
+        vec2 uv = (uSparkVP * vec4(vWorld + ray * t, 1.0)).xy * 0.5 + 0.5;
+        if (t > 0.0 && all(lessThan(abs(uv - 0.5), vec2(0.5)))) {
+            light += 0.75 * texture(uSparks, uv).rgb;
+        }
+    }
+    for (int i = 0; i < uLightCount; ++i) {
+        vec3 L = normalize(uLightPos[i] - vWorld);
+        light += 0.002 * uLightColor[i] * pow(max(dot(ray, L), 0.0), 240.0);
+    }
+    return light;
+}
+
+void main() {
+    vec3 N = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+    vec3 color = vec3(0.002, 0.004, 0.010) * (0.55 + abs(N.z));
+    if (vBlock.z >= 0.0) {
+        vec2 grid = vUV / vec2(1.10, 1.62);
+        vec2 edge = abs(fract(grid) - 0.5);
+        vec2 pane = 1.0 - smoothstep(vec2(0.30, 0.20), vec2(0.45, 0.38), edge);
+        float lit = hash(floor(grid) + vBlock.x * 11.0);
+        vec3 tint = mix(vec3(1.0, 0.51, 0.19), vec3(0.32, 0.68, 1.0), hash(vBlock.xx));
+        color += tint * pane.x * pane.y * smoothstep(0.60, 1.0, lit) * 0.29;
+        if (vBlock.z > 0.0) {
+            vec3 ray = reflect(normalize(vWorld - uCam), N);
+            color = color * 0.36 + glassReflection(ray) * (0.30 + 0.70 * pane.x * pane.y);
+            float rim = min(vUV.y, min(vUV.x, vBlock.y - vUV.x));
+            color += tint * (1.0 - smoothstep(0.06, 0.38, rim)) * 0.35;
+        }
+    }
+    float fog = smoothstep(270.0, 470.0, length(uCam - vWorld));
+    FragColor = vec4(mix(color, vec3(0.034, 0.040, 0.080), 0.65 * fog), 1.0);
 }
 )";
 
@@ -244,13 +351,29 @@ in vec2 vUV;
 out vec4 FragColor;
 uniform sampler2D uScene;
 uniform sampler2D uBloom;
+uniform sampler2D uNoise;
+uniform float uTime;
+uniform mat4 uMirror;
 
 vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
 void main() {
-    vec3 color = texture(uScene, vUV).rgb + texture(uBloom, vUV).rgb * 1.1;
+    vec4 scene = texture(uScene, vUV);
+    vec3 color = scene.rgb + texture(uBloom, vUV).rgb * 1.1;
+    // Reproject the far bank across y=0. Only the water receives this reflection.
+    if (scene.a < 1.0) {
+        vec4 p = uMirror * vec4(vUV * 2.0 - 1.0, 1.0, 1.0);
+        vec2 uv = 0.5 + 0.5 * p.xy / max(p.w, 0.001);
+        vec2 wave = vUV * vec2(2.4, 19.0) + uTime * vec2(0.025, 0.055);
+        float n = texture(uNoise, wave).r + 0.5 * texture(uNoise, wave * 2.5 - uTime * 0.18).r - 0.75;
+        uv += vec2(0.006, 0.050) * n;
+        vec2 edge = min(uv, 1.0 - uv);
+        float fade = smoothstep(0.0, 0.04, min(edge.x, edge.y));
+        vec3 image = texture(uScene, uv).rgb + texture(uBloom, uv).rgb;
+        color += image * (0.30 + 0.23 * n) * (1.0 - scene.a) * fade;
+    }
     color = aces(color * 1.25);
     color = pow(color, vec3(1.0 / 2.2));
     FragColor = vec4(color, 1.0);
